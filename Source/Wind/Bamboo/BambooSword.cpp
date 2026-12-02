@@ -99,10 +99,9 @@ void ABambooSword::UpdateSwing(float DeltaSeconds)
 		return;
 	}
 
-	// 0→1→0 的正弦：挥出去再自己回到静止姿态
-	const float Curve = FMath::Sin(UE_PI * Alpha);
-	const float Eased = FMath::InterpEaseInOut(0.0f, 1.0f, Curve, 2.0f);
-	SetActorRelativeRotation(FMath::Lerp(SwingRestRotation, SwingRestRotation + FRotator(0.0f, SwingAngle, 0.0f), Eased));
+	const float Eased = FMath::InterpEaseInOut(0.0f, 1.0f, Alpha, 2.0f);
+	const FQuat SwingOffset(FVector::UpVector, FMath::DegreesToRadians(SwingAngle * Eased));
+	SetActorRelativeRotation(SwingRestRotation.Quaternion() * SwingOffset);
 }
 
 void ABambooSword::SweepBlade(float DeltaSeconds)

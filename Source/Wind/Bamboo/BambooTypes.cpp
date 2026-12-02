@@ -16,6 +16,10 @@ namespace
 	constexpr float WobblePrimary = 0.003f;
 	constexpr float WobbleSecondary = 0.002f;
 	constexpr float MinInnerRadius = 0.6f;
+	constexpr float CoreDiaphragmThickness = 0.12f;
+	constexpr float MinEdgeDiaphragmThickness = 0.25f;
+	constexpr float MaxEdgeDiaphragmThickness = 0.6f;
+	constexpr float CutCollarSupportOffset = 0.25f;
 
 	/** 节环附近的加密采样偏移（相对节点高度）。 */
 	constexpr float CollarSampleOffsets[] = { -5.5f, -3.5f, -1.8f, -0.8f, 0.0f, 0.8f, 1.8f, 3.5f, 5.5f };
@@ -50,6 +54,15 @@ namespace
 	float InnerRadiusAtHeight(const FBambooStalkParams& Params, float Height, float WallThickness)
 	{
 		return FMath::Max(MinInnerRadius, FBambooGeometry::RadiusAtHeight(Params, Height) - WallThickness);
+	}
+
+	float DiaphragmThicknessAtRadius(float RadialAlpha, float WallThickness)
+	{
+		const float ClampedAlpha = FMath::Clamp(RadialAlpha, 0.0f, 1.0f);
+		const float SmoothAlpha = ClampedAlpha * ClampedAlpha * (3.0f - 2.0f * ClampedAlpha);
+		const float EdgeThickness = FMath::Clamp(WallThickness * 0.75f,
+			MinEdgeDiaphragmThickness, MaxEdgeDiaphragmThickness);
+		return FMath::Lerp(CoreDiaphragmThickness, EdgeThickness, SmoothAlpha);
 	}
 
 	/**
@@ -101,6 +114,21 @@ namespace
 		}
 	}
 
+	bool IsNearNodeCollar(const FBambooStalkParams& Params, float Height)
+	{
+		const int32 Bays = FMath::Max(Params.NodeCount, 1);
+		const float BayHeight = Params.Height / static_cast<float>(Bays);
+		for (int32 NodeIndex = 1; NodeIndex < Bays; ++NodeIndex)
+		{
+			const float NodeHeight = BayHeight * static_cast<float>(NodeIndex);
+			if (FMath::Abs(Height - NodeHeight) <= CollarSampleOffsets[UE_ARRAY_COUNT(CollarSampleOffsets) - 1])
+			{
+				return true;
+			}
+		}
+		return false;
+	}
+
 	/**
 	 * 斜切面与每根母线的交点高度。半径随高度变化，所以迭代几次求不动点。
 	 * 外壁带角度抖动，内壁不带——与侧壁的生成方式保持一致。
@@ -146,13 +174,246 @@ namespace
 	/** 按 UE 的正面约定（cross(V1-V0, V2-V0) = -Normal）展开一个四边形。 */
 	void PushQuad(FBambooMeshSection& Section, int32 V0, int32 V1, int32 V2, int32 V3)
 	{
-		Section.Triangles.Add(V0);
-		Section.Triangles.Add(V1);
-		Section.Triangles.Add(V3);
+		auto PushTriangleIfNonDegenerate = [&Section](int32 A, int32 B, int32 C)
+		{
+			const FVector Cross = FVector::CrossProduct(
+				Section.Vertices[B] - Section.Vertices[A],
+				Section.Vertices[C] - Section.Vertices[A]);
+			if (Cross.SizeSquared() > SMALL_NUMBER)
+			{
+				Section.Triangles.Add(A);
+				Section.Triangles.Add(B);
+				Section.Triangles.Add(C);
+			}
+		};
 
-		Section.Triangles.Add(V1);
-		Section.Triangles.Add(V2);
-		Section.Triangles.Add(V3);
+		PushTriangleIfNonDegenerate(V0, V1, V3);
+		PushTriangleIfNonDegenerate(V1, V2, V3);
+	}
+
+	void AddDiaphragm(FBambooMeshSection& Section, int32 Sides, float Radius, float WallThickness, float NodeHeight, float MeshOriginHeight,
+		const FBambooCutPlane* CutPlane, FBambooGeometry::ECutSide CutSide)
+	{
+		TArray<FVector2D> Ring;
+		TArray<float> SignedDistances;
+		Ring.Reserve(Sides);
+		SignedDistances.Reserve(Sides);
+
+		const bool bClip = CutPlane && CutPlane->IsValid() && CutSide != FBambooGeometry::ECutSide::None;
+		bool bEntireRingKept = true;
+		float MinSignedDistance = TNumericLimits<float>::Max();
+		float MaxSignedDistance = TNumericLimits<float>::Lowest();
+		for (int32 SideIndex = 0; SideIndex < Sides; ++SideIndex)
+		{
+			const float Angle = 2.0f * UE_PI * static_cast<float>(SideIndex) / static_cast<float>(Sides);
+			const FVector2D Point(FMath::Cos(Angle) * Radius, FMath::Sin(Angle) * Radius);
+			Ring.Add(Point);
+
+			const float SignedDistance = bClip
+				? CutPlane->Normal.X * (Point.X - CutPlane->Point.X)
+					+ CutPlane->Normal.Y * (Point.Y - CutPlane->Point.Y)
+					+ CutPlane->Normal.Z * (NodeHeight - CutPlane->Point.Z)
+				: 0.0f;
+			SignedDistances.Add(SignedDistance);
+			MinSignedDistance = FMath::Min(MinSignedDistance, SignedDistance);
+			MaxSignedDistance = FMath::Max(MaxSignedDistance, SignedDistance);
+
+			const bool bInside = CutSide == FBambooGeometry::ECutSide::Top
+				? SignedDistance <= 0.0f
+				: SignedDistance >= 0.0f;
+			bEntireRingKept &= !bClip || bInside;
+		}
+
+		TArray<FVector2D> Boundary;
+		if (bEntireRingKept)
+		{
+			Boundary = Ring;
+		}
+		else
+		{
+			Boundary.Reserve(Sides + 2);
+			auto AddBoundaryPoint = [&Boundary](const FVector2D& Point)
+			{
+				if (Boundary.Num() == 0 || !Boundary.Last().Equals(Point, KINDA_SMALL_NUMBER))
+				{
+					Boundary.Add(Point);
+				}
+			};
+
+			for (int32 SideIndex = 0; SideIndex < Sides; ++SideIndex)
+			{
+				const int32 NextSide = (SideIndex + 1) % Sides;
+				const FVector2D& Current = Ring[SideIndex];
+				const FVector2D& Next = Ring[NextSide];
+				const float CurrentDistance = SignedDistances[SideIndex];
+				const float NextDistance = SignedDistances[NextSide];
+				const bool bCurrentInside = CutSide == FBambooGeometry::ECutSide::Top
+					? CurrentDistance <= 0.0f
+					: CurrentDistance >= 0.0f;
+				const bool bNextInside = CutSide == FBambooGeometry::ECutSide::Top
+					? NextDistance <= 0.0f
+					: NextDistance >= 0.0f;
+
+				if (bCurrentInside != bNextInside)
+				{
+					const float Alpha = CurrentDistance / (CurrentDistance - NextDistance);
+					AddBoundaryPoint(FMath::Lerp(Current, Next, Alpha));
+				}
+				if (bNextInside)
+				{
+					AddBoundaryPoint(Next);
+				}
+			}
+
+			if (Boundary.Num() > 1 && Boundary[0].Equals(Boundary.Last(), KINDA_SMALL_NUMBER))
+			{
+				Boundary.Pop();
+			}
+		}
+
+		if (Boundary.Num() < 3)
+		{
+			return;
+		}
+
+		float SignedArea = 0.0f;
+		for (int32 Index = 0; Index < Boundary.Num(); ++Index)
+		{
+			const FVector2D& Current = Boundary[Index];
+			const FVector2D& Next = Boundary[(Index + 1) % Boundary.Num()];
+			SignedArea += Current.X * Next.Y - Next.X * Current.Y;
+		}
+		if (FMath::Abs(SignedArea) <= KINDA_SMALL_NUMBER)
+		{
+			return;
+		}
+
+		const FVector Normal(0.0f, 0.0f, 1.0f);
+		const float LocalNodeHeight = NodeHeight - MeshOriginHeight;
+		const float EdgeThickness = DiaphragmThicknessAtRadius(1.0f, WallThickness);
+		const bool bCutIntersectsDiaphragm = bClip
+			&& MinSignedDistance <= 0.0f && MaxSignedDistance >= 0.0f;
+		const bool bCutNearDiaphragm = bClip && (CutSide == FBambooGeometry::ECutSide::Top
+			? MaxSignedDistance >= -EdgeThickness * 0.5f
+			: MinSignedDistance <= EdgeThickness * 0.5f);
+		const bool bOneSidedThickness = bCutIntersectsDiaphragm || bCutNearDiaphragm;
+		const float CenterSignedDistance = bClip
+			? FVector::DotProduct(CutPlane->Normal,
+				FVector(-CutPlane->Point.X, -CutPlane->Point.Y, NodeHeight - CutPlane->Point.Z))
+			: 0.0f;
+		const bool bCenterInside = !bClip || (CutSide == FBambooGeometry::ECutSide::Top
+			? CenterSignedDistance <= 0.0f
+			: CenterSignedDistance >= 0.0f);
+
+		TArray<FVector2D> SurfacePoints;
+		const bool bUseCenter = bEntireRingKept || bCenterInside;
+		SurfacePoints.Reserve(Boundary.Num() + (bUseCenter ? 1 : 0));
+		if (bUseCenter)
+		{
+			SurfacePoints.Add(FVector2D::ZeroVector);
+		}
+		SurfacePoints.Append(Boundary);
+
+		TArray<int32> UpperIndices;
+		TArray<int32> LowerIndices;
+		UpperIndices.Reserve(SurfacePoints.Num());
+		LowerIndices.Reserve(SurfacePoints.Num());
+		for (const FVector2D& Point : SurfacePoints)
+		{
+			const float Thickness = DiaphragmThicknessAtRadius(Point.Size() / Radius, WallThickness);
+			const float UpperHeight = NodeHeight + (bOneSidedThickness
+				? (CutSide == FBambooGeometry::ECutSide::Bottom ? Thickness : 0.0f)
+				: Thickness * 0.5f);
+			const float LowerHeight = NodeHeight - (bOneSidedThickness
+				? (CutSide == FBambooGeometry::ECutSide::Top ? Thickness : 0.0f)
+				: Thickness * 0.5f);
+			const float Angle = FMath::Atan2(Point.Y, Point.X);
+			const FVector Tangent(-FMath::Sin(Angle), FMath::Cos(Angle), 0.0f);
+			const FVector2D UV(0.5f + 0.5f * Point.X / Radius, 0.5f + 0.5f * Point.Y / Radius);
+
+			UpperIndices.Add(PushVertex(Section, FVector(Point.X, Point.Y, UpperHeight - MeshOriginHeight),
+				Normal, Tangent, UV));
+			LowerIndices.Add(PushVertex(Section, FVector(Point.X, Point.Y, LowerHeight - MeshOriginHeight),
+				-FVector::UpVector, Tangent, UV));
+		}
+
+		auto PushTriangleWithNormal = [&Section](int32 A, int32 B, int32 C, const FVector& FaceNormal)
+		{
+			const FVector Cross = FVector::CrossProduct(
+				Section.Vertices[B] - Section.Vertices[A],
+				Section.Vertices[C] - Section.Vertices[A]);
+			if (Cross.SizeSquared() <= SMALL_NUMBER)
+			{
+				return;
+			}
+			if (FVector::DotProduct(Cross, FaceNormal) > 0.0f)
+			{
+				Swap(B, C);
+			}
+			Section.Triangles.Add(A);
+			Section.Triangles.Add(B);
+			Section.Triangles.Add(C);
+		};
+
+		for (int32 Index = 1; Index + 1 < SurfacePoints.Num(); ++Index)
+		{
+			PushTriangleWithNormal(UpperIndices[0], UpperIndices[Index], UpperIndices[Index + 1], Normal);
+			PushTriangleWithNormal(LowerIndices[0], LowerIndices[Index], LowerIndices[Index + 1], -Normal);
+		}
+
+		for (int32 Index = 0; Index < Boundary.Num(); ++Index)
+		{
+			const int32 NextIndex = (Index + 1) % Boundary.Num();
+			const FVector2D& Current = Boundary[Index];
+			const FVector2D& Next = Boundary[NextIndex];
+			const float Angle = FMath::Atan2((Current.Y + Next.Y) * 0.5f, (Current.X + Next.X) * 0.5f);
+			FVector SideNormal(FMath::Cos(Angle), FMath::Sin(Angle), 0.0f);
+
+			const float CurrentDistance = bClip
+				? FVector::DotProduct(CutPlane->Normal,
+					FVector(Current.X - CutPlane->Point.X, Current.Y - CutPlane->Point.Y, NodeHeight - CutPlane->Point.Z))
+				: 1.0f;
+			const float NextDistance = bClip
+				? FVector::DotProduct(CutPlane->Normal,
+					FVector(Next.X - CutPlane->Point.X, Next.Y - CutPlane->Point.Y, NodeHeight - CutPlane->Point.Z))
+				: 1.0f;
+			if (bClip && FMath::Abs(CurrentDistance) <= KINDA_SMALL_NUMBER
+				&& FMath::Abs(NextDistance) <= KINDA_SMALL_NUMBER)
+			{
+				SideNormal = (CutSide == FBambooGeometry::ECutSide::Top
+					? CutPlane->Normal
+					: -CutPlane->Normal).GetSafeNormal();
+			}
+
+			const FVector2D Tangent2D = (Next - Current).GetSafeNormal();
+			const FVector SideTangent(Tangent2D.X, Tangent2D.Y, 0.0f);
+			const FVector2D CurrentUV(0.5f + 0.5f * Current.X / Radius, 0.5f + 0.5f * Current.Y / Radius);
+			const FVector2D NextUV(0.5f + 0.5f * Next.X / Radius, 0.5f + 0.5f * Next.Y / Radius);
+			const float ThicknessCurrent = DiaphragmThicknessAtRadius(Current.Size() / Radius, WallThickness);
+			const float ThicknessNext = DiaphragmThicknessAtRadius(Next.Size() / Radius, WallThickness);
+			const float UpperCurrent = NodeHeight + (bOneSidedThickness
+				? (CutSide == FBambooGeometry::ECutSide::Bottom ? ThicknessCurrent : 0.0f)
+				: ThicknessCurrent * 0.5f) - MeshOriginHeight;
+			const float LowerCurrent = NodeHeight - (bOneSidedThickness
+				? (CutSide == FBambooGeometry::ECutSide::Top ? ThicknessCurrent : 0.0f)
+				: ThicknessCurrent * 0.5f) - MeshOriginHeight;
+			const float UpperNext = NodeHeight + (bOneSidedThickness
+				? (CutSide == FBambooGeometry::ECutSide::Bottom ? ThicknessNext : 0.0f)
+				: ThicknessNext * 0.5f) - MeshOriginHeight;
+			const float LowerNext = NodeHeight - (bOneSidedThickness
+				? (CutSide == FBambooGeometry::ECutSide::Top ? ThicknessNext : 0.0f)
+				: ThicknessNext * 0.5f) - MeshOriginHeight;
+
+			const int32 SideTopCurrent = PushVertex(Section, FVector(Current.X, Current.Y, UpperCurrent),
+				SideNormal, SideTangent, CurrentUV);
+			const int32 SideTopNext = PushVertex(Section, FVector(Next.X, Next.Y, UpperNext),
+				SideNormal, SideTangent, NextUV);
+			const int32 SideBottomNext = PushVertex(Section, FVector(Next.X, Next.Y, LowerNext),
+				SideNormal, SideTangent, NextUV);
+			const int32 SideBottomCurrent = PushVertex(Section, FVector(Current.X, Current.Y, LowerCurrent),
+				SideNormal, SideTangent, CurrentUV);
+			PushQuad(Section, SideTopCurrent, SideTopNext, SideBottomNext, SideBottomCurrent);
+		}
 	}
 }
 
@@ -261,11 +522,49 @@ void FBambooGeometry::BuildSection(const FBambooStalkParams& Params, float Botto
 	// 固定环：斜切时只保留切口内侧的那些
 	TArray<float> FixedHeights;
 	BuildProfileHeights(Params, BottomHeight, TopHeight, FixedHeights);
+	if (bSlanted)
+	{
+		const int32 Bays = FMath::Max(Params.NodeCount, 1);
+		const float BayHeight = Params.Height / static_cast<float>(Bays);
+		for (int32 NodeIndex = 1; NodeIndex < Bays; ++NodeIndex)
+		{
+			const float NodeHeight = BayHeight * static_cast<float>(NodeIndex);
+			if (NodeHeight < MinCutHeight - CollarSampleOffsets[UE_ARRAY_COUNT(CollarSampleOffsets) - 1]
+				|| NodeHeight > MaxCutHeight + CollarSampleOffsets[UE_ARRAY_COUNT(CollarSampleOffsets) - 1])
+			{
+				continue;
+			}
+
+			const float SupportHeight = NodeHeight
+				+ (CutSide == ECutSide::Top ? -CutCollarSupportOffset : CutCollarSupportOffset);
+			if (SupportHeight <= BottomHeight || SupportHeight >= TopHeight)
+			{
+				continue;
+			}
+
+			const bool bAlreadySampled = FixedHeights.ContainsByPredicate([SupportHeight](float Height)
+			{
+				return FMath::IsNearlyEqual(Height, SupportHeight, MinRingSpacing);
+			});
+			if (!bAlreadySampled)
+			{
+				FixedHeights.Add(SupportHeight);
+			}
+		}
+		FixedHeights.Sort();
+	}
+
 	for (int32 Index = FixedHeights.Num() - 1; Index >= 0; --Index)
 	{
 		const float Height = FixedHeights[Index];
-		const bool bKeep = !bSlanted
-			|| (CutSide == ECutSide::Top ? Height < MinCutHeight - 0.05f : Height > MaxCutHeight + 0.05f);
+		const bool bFullyInside = CutSide == ECutSide::Top
+			? Height < MinCutHeight - 0.05f
+			: Height > MaxCutHeight + 0.05f;
+		const bool bCutIntersectsCollar = bSlanted
+			&& IsNearNodeCollar(Params, Height)
+			&& Height > MinCutHeight + 0.05f
+			&& Height < MaxCutHeight - 0.05f;
+		const bool bKeep = !bSlanted || bFullyInside || bCutIntersectsCollar;
 		if (!bKeep)
 		{
 			FixedHeights.RemoveAt(Index);
@@ -303,7 +602,17 @@ void FBambooGeometry::BuildSection(const FBambooStalkParams& Params, float Botto
 		{
 			return bOuter ? CutOuterHeights[SideIndex] : CutInnerHeights[SideIndex];
 		}
-		return FixedHeights[RingIndex - FixedOffset];
+
+		const float FixedHeight = FixedHeights[RingIndex - FixedOffset];
+		if (!bSlanted)
+		{
+			return FixedHeight;
+		}
+
+		const float CutHeight = bOuter ? CutOuterHeights[SideIndex] : CutInnerHeights[SideIndex];
+		return CutSide == ECutSide::Top
+			? FMath::Min(FixedHeight, CutHeight)
+			: FMath::Max(FixedHeight, CutHeight);
 	};
 
 	FBambooMeshSection& OuterSection = OutSections[SectionOuterWall];
@@ -441,54 +750,9 @@ void FBambooGeometry::BuildSection(const FBambooStalkParams& Params, float Botto
 			continue;
 		}
 
-		// 斜切面之外的那部分已经没了，不再生成隔膜
-		if (bSlanted && (CutSide == ECutSide::Top ? NodeHeight >= MinCutHeight : NodeHeight <= MaxCutHeight))
-		{
-			continue;
-		}
-
-		int32 FixedIndex = INDEX_NONE;
-		for (int32 Index = 0; Index < FixedHeights.Num(); ++Index)
-		{
-			if (FMath::IsNearlyEqual(FixedHeights[Index], NodeHeight, 0.01f))
-			{
-				FixedIndex = Index;
-				break;
-			}
-		}
-
-		if (FixedIndex == INDEX_NONE)
-		{
-			continue;
-		}
-
-		const FVector Normal(0.0f, 0.0f, 1.0f);
-		const float LocalNodeHeight = NodeHeight - MeshOriginHeight;
-		const int32 CenterIndex = PushVertex(CutSection, FVector(0.0f, 0.0f, LocalNodeHeight), Normal, FVector(1.0f, 0.0f, 0.0f), FVector2D(0.5f, 0.5f));
-		const int32 RingBase = CutSection.Vertices.Num();
-
 		const float Radius = InnerRadiusAtHeight(Params, NodeHeight, WallThickness);
-		for (int32 SideIndex = 0; SideIndex < Sides; ++SideIndex)
-		{
-			const float Angle = 2.0f * UE_PI * static_cast<float>(SideIndex) / static_cast<float>(Sides);
-			const float CosAngle = FMath::Cos(Angle);
-			const float SinAngle = FMath::Sin(Angle);
-
-			PushVertex(CutSection,
-				FVector(CosAngle * Radius, SinAngle * Radius, LocalNodeHeight),
-				Normal,
-				FVector(-SinAngle, CosAngle, 0.0f),
-				FVector2D(0.5f + 0.5f * CosAngle, 0.5f + 0.5f * SinAngle));
-		}
-
-		for (int32 SideIndex = 0; SideIndex < Sides; ++SideIndex)
-		{
-			const int32 NextSide = (SideIndex + 1) % Sides;
-
-			CutSection.Triangles.Add(CenterIndex);
-			CutSection.Triangles.Add(RingBase + NextSide);
-			CutSection.Triangles.Add(RingBase + SideIndex);
-		}
+		AddDiaphragm(CutSection, Sides, Radius, WallThickness, NodeHeight, MeshOriginHeight,
+			bSlanted ? CutPlane : nullptr, CutSide);
 	}
 }
 
