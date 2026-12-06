@@ -18,7 +18,7 @@ argument-hint: <模块名>，以及其内容描述
 - 运行一次工程重生成：
 
   ```
-  Engine\Build\BatchFiles\Build.bat -Mode=GenerateProjectFiles -Project=E:\Github\Wind\Wind.uproject -VSCode
+  powershell -NoProfile -File E:\Github\Wind\Tools\setup-vscode.ps1
   ```
 
   仔细读输出里的 `Warning:` 和 `Exception while creating build target`——依赖问题只在这里暴露。

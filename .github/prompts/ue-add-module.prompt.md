@@ -15,5 +15,5 @@ Follow this checklist in order:
 
 Then:
 
-- Run the workspace task `UE: Generate Project Files (VSCode)` and read the output for `Warning:` and `Exception while creating build target` lines — dependency problems appear only there.
+- Run `powershell -NoProfile -File E:\Github\Wind\Tools\setup-vscode.ps1` and read the output for `Warning:` and `Exception while creating build target` lines — dependency problems appear only there.
 - Finish with an incremental build of `WindEditor Win64 Development` and report the final `Result:` line.

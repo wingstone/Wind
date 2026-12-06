@@ -17,10 +17,10 @@ You implement and refactor Unreal Engine 5.8 C++ for the Wind project.
 
 1. Read the type you are extending plus one sibling in the same `Variant_*` folder, and match its existing style and comment density.
 2. Implement following `.github/instructions/ue-cpp.instructions.md`.
-3. If your change adds or removes files in a module, or touches any `*.Build.cs` / `*.Target.cs` / `*.uplugin`, regenerate project data first (task `UE: Generate Project Files (VSCode)`).
+3. If your change adds or removes files in a module, or touches any `*.Build.cs` / `*.Target.cs` / `*.uplugin`, regenerate project data first: run `Tools\setup-vscode.ps1`.
 4. Build incrementally and fix every error before reporting done:
 
-   `Engine\Build\BatchFiles\Build.bat WindEditor Win64 Development E:\Github\Wind\Wind.uproject -waitmutex` with `cwd = E:\ProgramFiles\Epic Games\UE_5.8` (or task `UE: Build WindEditor Development`).
+   `Engine\Build\BatchFiles\Build.bat WindEditor Win64 Development E:\Github\Wind\Wind.uproject -waitmutex` with `cwd = E:\ProgramFiles\Epic Games\UE_5.8` (or the generated task `WindEditor Win64 Development Build`).
 
 ## Output
 

@@ -30,7 +30,7 @@ PrivatePCHHeaderFile = "WindPCH.h";
 任何 `.Build.cs` / `.Target.cs` / `.uplugin` 改动之后都要重新生成 IntelliSense 与工程数据，否则新模块对编辑器与语言服务器都不可见：
 
 ```
-Engine\Build\BatchFiles\Build.bat -Mode=GenerateProjectFiles -Project=E:\Github\Wind\Wind.uproject -VSCode
+powershell -NoProfile -File E:\Github\Wind\Tools\setup-vscode.ps1
 ```
 
 生成结果中的 `Warning:` / `Exception while creating build target` 行要读一遍：插件依赖缺失、程序目标不受支持等问题只会在这里暴露。

@@ -25,11 +25,13 @@ Engine\Binaries\Win64\UnrealEditor-Cmd.exe E:\Github\Wind\Wind.uproject -ExecCmd
 
   注意：该命令在**测试失败**和**过滤串零匹配**两种情况下都返回非零退出码，所以"没找到测试"会被当成失败。
 
-- 增删模块、修改 `*.Build.cs`/`*.uplugin`/`*.Target.cs` 后，必须重新生成 IntelliSense 数据：
+- 增删模块、修改 `*.Build.cs`/`*.uplugin`/`*.Target.cs` 后，必须重新生成工程数据：
 
 ```
-Engine\Build\BatchFiles\Build.bat -Mode=GenerateProjectFiles -Project=E:\Github\Wind\Wind.uproject -VSCode
+powershell -NoProfile -File E:\Github\Wind\Tools\setup-vscode.ps1
 ```
+
+  `Wind.code-workspace`（含构建任务与启动配置）、`.vscode/c_cpp_properties.json`、`compileCommands_*.json` 都由 UBT 生成，不要手改；IDE 格式由 `Build/BuildConfiguration.xml` 指定为 VisualStudioCode。`.ignore` 也会被 UBT 覆写，脚本会按首行标记还原手工维护的版本。
 
 - UE 5.8 **不存在** `RunUBT.bat`，不要引用它。
 
@@ -48,7 +50,7 @@ Engine\Build\BatchFiles\Build.bat -Mode=GenerateProjectFiles -Project=E:\Github\
 - 绝不修改 `Wind.uproject` 的 `EngineAssociation`
 - 新增依赖只能写进 `*.Build.cs`；不要在源码里用 `#include` 绕过模块边界
 - `UE5` 文件夹下的引擎源码是只读参考，不要修改引擎文件
-- `.vscode/compileCommands_*.json` 和 `c_cpp_properties.json` 由 UBT 生成，不要手改；`.vscode/tasks.json` 与 `.vscode/settings.json` 是手写的，可以改
+- `Wind.code-workspace`、`.vscode/compileCommands_*.json`、`c_cpp_properties.json` 由 UBT 生成，不要手改；`.vscode/settings.json` 与 `.ignore` 是手写的（`.ignore` 会被 UBT 覆写，`Tools\setup-vscode.ps1` 按首行标记还原）
 
 ### Git 操作硬性约束
 

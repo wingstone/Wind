@@ -21,7 +21,7 @@ tools: Read, Edit, Write, Grep, Glob, Bash
 3. 若改动新增/删除模块文件，或触及 `*.Build.cs` / `*.Target.cs` / `*.uplugin`，先重新生成工程数据：
 
    ```
-   Engine\Build\BatchFiles\Build.bat -Mode=GenerateProjectFiles -Project=E:\Github\Wind\Wind.uproject -VSCode
+   powershell -NoProfile -File E:\Github\Wind\Tools\setup-vscode.ps1
    ```
 
 4. 增量构建，所有错误都修完再汇报完成：

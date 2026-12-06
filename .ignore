@@ -1,3 +1,5 @@
+# Wind: hand-maintained. UBT overwrites this during -projectfiles; Tools\setup-vscode.ps1 restores it.
+#
 # Tool-agnostic ignore file, read by search/indexing tools (ripgrep and everything
 # built on it: VS Code search, agent code search). Git does NOT read this file --
 # anything that matters for version control belongs in .gitignore.

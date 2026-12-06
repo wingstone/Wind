@@ -14,4 +14,4 @@ Requirements:
 - Prefer pure-logic tests (math, state machines, data structures). If an actor is unavoidable, spawn it into a transient world created inside the test rather than relying on an existing map.
 - Assert with `TestEqual` / `TestTrue` / `TestNotNull` (and the `TestEqual` overload taking a failure message) so failures report actual values.
 
-Then verify by running the workspace task `UE: Run Automation Tests (headless)` and report the pass/fail summary, including how many tests ran.
+Then verify by running the headless harness described in `CLAUDE.md` (`UnrealEditor-Cmd.exe ... -ExecCmds="Automation RunTests Wind.;Quit"`) and report the pass/fail summary, including how many tests ran.

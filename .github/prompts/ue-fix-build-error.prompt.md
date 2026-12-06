@@ -5,7 +5,7 @@ agent: "agent"
 
 There are Unreal C++ build failures in the Wind project. Work this loop:
 
-1. Build to capture the current errors using the workspace task `UE: Build WindEditor Development`, or directly:
+1. Build to capture the current errors using the generated workspace task `WindEditor Win64 Development Build`, or directly:
 
    `Engine\Build\BatchFiles\Build.bat WindEditor Win64 Development E:\Github\Wind\Wind.uproject -waitmutex` — with `cwd = E:\ProgramFiles\Epic Games\UE_5.8`.
 

@@ -1,7 +1,7 @@
 {
-	// The engine install path is hard-coded in tasks.json and Wind.code-workspace.
-	// To switch machines, copy local.config.example -> local.config, fill in your
-	// local paths, and run Tools\setup-vscode.ps1. See local.config.example for details.
+	// Wind.code-workspace (workspace folders, build tasks, launch configs) is generated
+	// by UnrealBuildTool, not by hand: run Tools\setup-vscode.ps1, which reads local.config.
+	// Only this file is hand-written; edit local.config (not the workspace) when paths move.
 	// Treat UE build/descriptor scripts as their host language instead of plain text.
 	"files.associations": {
 		"*.Build.cs": "csharp",
