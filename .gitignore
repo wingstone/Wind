@@ -2,9 +2,10 @@
 .vs/
 .git/
 
-# .vscode: settings.json 手写可共享；compileCommands_*.json / c_cpp_properties.json 由 UBT 生成。
+# .vscode: settings.json / mcp.json 手写可共享；compileCommands_*.json / c_cpp_properties.json 由 UBT 生成。
 .vscode/*
 !.vscode/settings.json
+!.vscode/mcp.json
 
 # workspace 文件含本机路径，由 UBT（-projectfiles）生成，不进版本控制
 Wind.code-workspace

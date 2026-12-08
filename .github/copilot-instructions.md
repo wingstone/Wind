@@ -35,6 +35,14 @@ powershell -NoProfile -File E:\Github\Wind\Tools\setup-vscode.ps1
 
 - UE 5.8 **不存在** `RunUBT.bat`，不要引用它。
 
+- 烘焙 OfflineHeightMap（跑 `UWorldPartitionOfflineHeightMapBuilder`，地图里必须有 `AOfflineHeightMapActor`）：
+
+```
+Tools\bake-offline-heightmap.bat /Game/ArtLab/Rain/Demo_Rain
+```
+
+  该 builder 需要真实渲染（会抓场景），所以不能加 `-nullrhi`；脚本内部已带 `-AllowCommandletRendering`。引擎路径取自 `local.config`，不需要烘焙的地图会直接空跑返回。自动流程调用时请设 `NO_PAUSE=1`，否则脚本末尾会等待按键。
+
 ## 代码结构
 
 - `Source/Wind/Wind.Build.cs` — 唯一运行时模块；`WindPCH.h` 为私有 PCH（`UseExplicitOrSharedPCHs`）
@@ -42,7 +50,13 @@ powershell -NoProfile -File E:\Github\Wind\Tools\setup-vscode.ps1
 - `Source/Wind/Variant_{Combat,Flight,Platforming,SideScrolling}/` — Epic 官方模板的四个玩法变体，各自含 `AI/`、`Gameplay/`、`UI/`、`Interfaces/`、`Animation/`；这些目录已全部加入 `PublicIncludePaths`，因此变体之间可以直接互相 include
 - `Source/Wind.Target.cs`（Game）、`Source/WindEditor.Target.cs`（Editor）
 - `Plugins/` — `WindSystem`、`Fluid2DSystem`、`WeatherSystem`、`CommonTools`、`ElectronicNodes`
-- `Tools/` — 文本文件合并/还原辅助脚本
+- `Tools/` — 文本文件合并/还原辅助脚本、`bake-offline-heightmap.bat`（OfflineHeightMap 烘焙）
+
+## Unreal MCP
+
+- 引擎实验插件 `ModelContextProtocol`（Unreal MCP server）已在 `Wind.uproject` 启用，`Config/DefaultEditorPerProjectUserSettings.ini` 里 `bAutoStartServer=True`，Editor 启动即监听 `http://localhost:8000/mcp`（Streamable HTTP，路径 `/mcp`）。
+- VS Code 侧客户端配置见 `.vscode/mcp.json`（`"type": "http"`）；改了 ini 需要重启 Editor 才生效，当前会话可临时在 Output Log 执行 `ModelContextProtocol.StartServer` 手动启动。
+- `bEnableToolSearch=True`（默认）时 `tools/list` 只返回 `list_toolsets` / `describe_toolset` / `call_tool` 三个元工具。
 
 ## 硬性约束
 
