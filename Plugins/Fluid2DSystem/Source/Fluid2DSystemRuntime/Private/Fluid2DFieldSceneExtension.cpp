@@ -1025,7 +1025,7 @@ void FFluid2DFieldSceneExtension::FUpdater::EnsureLayerResources_RenderThread(FR
 	const bool bUsePressureField = SolverType == EFluidSolverType::NavierStokes;
 	const bool bUseNormalField = SolverType != EFluidSolverType::NavierStokes;
 
-	const auto EnsureRenderTarget = [&GraphBuilder, &GridExtent](TRefCountPtr<IPooledRenderTarget>& RenderTarget, EPixelFormat Format, const TCHAR* DebugName)
+	const auto EnsureRenderTarget = [&GraphBuilder, &GridExtent](TRefCountPtr<IPooledRenderTarget>& RenderTarget, EPixelFormat Format, const TCHAR* DebugName, const FLinearColor& ClearColor = FLinearColor::Black)
 	{
 		if (RenderTarget.IsValid())
 		{
@@ -1034,7 +1034,7 @@ void FFluid2DFieldSceneExtension::FUpdater::EnsureLayerResources_RenderThread(FR
 
 		GRenderTargetPool.FindFreeElement(GraphBuilder.RHICmdList, CreateWindRenderTargetDesc(GridExtent, Format), RenderTarget, DebugName);
 		FRDGTextureRef Texture = GraphBuilder.RegisterExternalTexture(RenderTarget);
-		AddClearRenderTargetPass(GraphBuilder, Texture, FLinearColor::Black);
+		AddClearRenderTargetPass(GraphBuilder, Texture, ClearColor);
 	};
 
 	for (uint32 i = 0; i < 3; i++)
@@ -1062,7 +1062,9 @@ void FFluid2DFieldSceneExtension::FUpdater::EnsureLayerResources_RenderThread(FR
 	if (bUseNormalField)
 	{
 		// RG: encoded normal xy (unpack via xy*2-1). B: foam curvature (peak-positive -∇²h, unsigned).
-		EnsureRenderTarget(Layer.NormalFieldRT, EPixelFormat::PF_FloatR11G11B10, TEXT("NormalFieldRT"));
+		// Clear to the default normal (flat up) so texels not yet written by a solver step sample as an
+		// unperturbed surface instead of the packed (-1, -1) black would decode to.
+		EnsureRenderTarget(Layer.NormalFieldRT, EPixelFormat::PF_FloatR11G11B10, TEXT("NormalFieldRT"), FLinearColor(0.5f, 0.5f, 1.0f));
 	}
 }
 
@@ -1132,6 +1134,7 @@ namespace Fluid2DSimulation
 	static void GetDefaultParameters(FFluid2DSimulationParameters& OutParameters, FRDGBuilder& GraphBuilder)
 	{
 		const FRDGTextureSRVRef BlackDummy = GraphBuilder.CreateSRV(GSystemTextures.GetBlackDummy(GraphBuilder));
+		const FRDGTextureSRVRef DefaultNormal8Bit = GraphBuilder.CreateSRV(GSystemTextures.GetDefaultNormal8Bit(GraphBuilder));
 		FRHISamplerState* BilinearClamp = TStaticSamplerState<SF_Bilinear, AM_Clamp, AM_Clamp, AM_Clamp>::GetRHI();
 
 		OutParameters.UVScaleOffset = FVector4f::One();
@@ -1140,24 +1143,24 @@ namespace Fluid2DSimulation
 		OutParameters.Fluid2DHeightMapTextureSampler = BilinearClamp;
 		OutParameters.Fluid2DVelocityMapTexture = BlackDummy;
 		OutParameters.Fluid2DVelocityMapTextureSampler = BilinearClamp;
-		OutParameters.Fluid2DNormalMapTexture = BlackDummy;
+		OutParameters.Fluid2DNormalMapTexture = DefaultNormal8Bit;
 		OutParameters.Fluid2DNormalMapTextureSampler = BilinearClamp;
 
 		OutParameters.Fluid2DShallowWaterUVScaleOffset = FVector4f::One();
 		OutParameters.Fluid2DShallowWaterMapSizeAndInv = FVector4f::One();
 		OutParameters.Fluid2DShallowWaterHeightMapTexture = BlackDummy;
 		OutParameters.Fluid2DShallowWaterVelocityMapTexture = BlackDummy;
-		OutParameters.Fluid2DShallowWaterNormalMapTexture = BlackDummy;
+		OutParameters.Fluid2DShallowWaterNormalMapTexture = DefaultNormal8Bit;
 		OutParameters.Fluid2DNavierStokesUVScaleOffset = FVector4f::One();
 		OutParameters.Fluid2DNavierStokesMapSizeAndInv = FVector4f::One();
 		OutParameters.Fluid2DNavierStokesHeightMapTexture = BlackDummy;
 		OutParameters.Fluid2DNavierStokesVelocityMapTexture = BlackDummy;
-		OutParameters.Fluid2DNavierStokesNormalMapTexture = BlackDummy;
+		OutParameters.Fluid2DNavierStokesNormalMapTexture = DefaultNormal8Bit;
 		OutParameters.Fluid2DMaskAccumulateUVScaleOffset = FVector4f::One();
 		OutParameters.Fluid2DMaskAccumulateMapSizeAndInv = FVector4f::One();
 		OutParameters.Fluid2DMaskAccumulateHeightMapTexture = BlackDummy;
 		OutParameters.Fluid2DMaskAccumulateVelocityMapTexture = BlackDummy;
-		OutParameters.Fluid2DMaskAccumulateNormalMapTexture = BlackDummy;
+		OutParameters.Fluid2DMaskAccumulateNormalMapTexture = DefaultNormal8Bit;
 		OutParameters.Fluid2DFieldSampler = BilinearClamp;
 	}
 }

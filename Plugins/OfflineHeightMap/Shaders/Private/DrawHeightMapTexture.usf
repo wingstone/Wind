@@ -1,0 +1,30 @@
+// Copyright KuaiShou Games, Inc. All Rights Reserved.
+// Author: wuning03@kuaishou.com
+
+#include "/Engine/Private/Common.ush"
+
+float4 Params0;		// xy: pixel offset, z: not used, w: pixels Scale;
+
+Texture2D DrawTexture;
+SamplerState DrawTextureSampler;
+
+void MainVS(
+	in float2 InPosition : ATTRIBUTE0,
+	out float2 OutTexCoord : TEXCOORD0,
+	out float4 OutPosition : SV_POSITION
+	)
+{
+	OutPosition = float4((InPosition * Params0.w + Params0.xy) * 2.0 - 1.0, 0.0, 1.0);
+	OutPosition.y = - OutPosition.y;
+	OutTexCoord = InPosition;
+}
+
+void MainPS(
+	in float2 TexCoord : TEXCOORD0,
+	out float4 OutColor : SV_Target0
+	)
+{
+	float PrevHeightVal = Texture2DSampleLevel(DrawTexture, DrawTextureSampler, TexCoord, 0).r;
+
+	OutColor = float4(PrevHeightVal, 0, 0, 1);
+}

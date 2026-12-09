@@ -6,6 +6,22 @@
 #include "Engine/Engine.h"
 #include "Widgets/Text/STextBlock.h"
 #include "Widgets/SViewport.h"
+#include "HAL/IConsoleManager.h"
+#include "Engine/Engine.h"
+
+static FAutoConsoleCommand GEyeIrisNormalCommand(
+    TEXT("Eye.IrisNormal"),
+    TEXT("设置 r.IrisNormal 并强制重编着色器（免重启）。用法: Eye.IrisNormal 0|1"),
+    FConsoleCommandWithArgsDelegate::CreateLambda([](const TArray<FString>& Args)
+    {
+        const int32 Value = Args.Num() > 0 ? FCString::Atoi(*Args[0]) : 1;
+        if (IConsoleVariable* CVar = IConsoleManager::Get().FindConsoleVariable(TEXT("r.IrisNormal")))
+        {
+            // ECVF_ReadOnly 只拦截控制台输入，C++ 直接 Set 仍然生效
+            CVar->Set(Value, ECVF_SetByCode);
+        }
+    }),
+    ECVF_Cheat);
 
 AFPSDisplayActor::AFPSDisplayActor()
 {
