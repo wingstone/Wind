@@ -26,17 +26,20 @@ public:
 
 	ABambooCutPiece();
 
-	/** 从切口平面起生成掉落的整段，复用竹子本体的材质，并按冲击参数给物理初速度。 */
-	void InitPiece(const FBambooStalkParams& InParams, const FBambooCutPlane& Plane, const FBambooCutImpact& Impact,
-		const TArray<UMaterialInterface*>& SectionMaterials);
+	/**
+	 * 接管切下来的整段几何（顶点已经以切口为原点，切口就是本地过原点的那张平面），
+	 * 复用竹子本体的材质，并按冲击参数给物理初速度。
+	 */
+	void InitPiece(TArray<FBambooMeshSection>&& Sections, const FBambooCutImpact& Impact,
+		const TArray<UMaterialInterface*>& SectionMaterials, const FBambooCutPlane& LocalPlane);
 
 	/**
 	 * 接管另一个程序化网格组件的分段几何（SliceProceduralMesh 切出来的另一半）。
 	 * 顶点沿用源组件的本地空间，所以本 Actor 必须摆在源组件的变换上。
 	 * 成功接管时返回 true，源组件会被销毁。
 	 */
-	bool InitPieceFromComponent(UProceduralMeshComponent* SourceMesh, const FBambooStalkParams& InParams,
-		const FBambooCutPlane& Plane, const FBambooCutImpact& Impact);
+	bool InitPieceFromComponent(UProceduralMeshComponent* SourceMesh, const FBambooCutImpact& Impact,
+		const FBambooCutPlane& LocalPlane);
 
 protected:
 
@@ -59,17 +62,17 @@ protected:
 	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Bamboo", meta = (ClampMin = "0"))
 	float MaxLaunchSpeed = 1200.0f;
 
-	/** 竹材密度（克/立方厘米），用来按真实壁体积算质量；凸包质量会把中空竹段当成实心。 */
+	/** 竹材密度（克/立方厘米），用来按真实体积算质量；凸包质量会把中空竹段当成实心。 */
 	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Bamboo", meta = (ClampMin = "0.01"))
 	float DensityGramsPerCubicCm = 0.7f;
 
 private:
 
 	/** 建好碰撞、开物理、按体积设质量，最后施加冲量。 */
-	void SetupPhysics(const FBambooStalkParams& InParams, const FBambooCutImpact& Impact, const FBambooCutPlane* Plane);
+	void SetupPhysics(float VolumeCubicCm, const FBambooCutImpact& Impact, const FBambooCutPlane* LocalPlane);
 
-	/** 按冲击参数给刚体一个初速度；Plane 非空时把作用点投影到切面上。 */
-	void ApplyImpulse(const FBambooCutImpact& Impact, const FBambooCutPlane* Plane);
+	/** 按冲击参数给刚体一个初速度；LocalPlane 非空时把作用点投影到切面上。 */
+	void ApplyImpulse(const FBambooCutImpact& Impact, const FBambooCutPlane* LocalPlane);
 
 	/** 网格上所有顶点（本地空间），用来生成凸包。 */
 	TArray<FVector> CollectPiecePoints();

@@ -44,26 +44,31 @@ namespace
 		return Hulls;
 	}
 
-	/** 中空管壁的体积（立方厘米）：沿高度积分 π(R² - r²)，够准且不受内部隔膜影响。 */
-	float ComputeWallVolume(const FBambooStalkParams& Params, float BottomHeight, float TopHeight)
+	/** 闭合网格的体积（立方厘米）：几何是裁剪出来的，直接按散度定理量比按理论壁厚积分更准。 */
+	float ComputeComponentVolume(UProceduralMeshComponent* Mesh)
 	{
-		const float Length = TopHeight - BottomHeight;
-		if (Length <= KINDA_SMALL_NUMBER)
+		TArray<FVector> Vertices;
+		TArray<int32> Triangles;
+		for (int32 SectionIndex = 0; SectionIndex < Mesh->GetNumSections(); ++SectionIndex)
 		{
-			return 0.0f;
+			const FProcMeshSection* Section = Mesh->GetProcMeshSection(SectionIndex);
+			if (!Section)
+			{
+				continue;
+			}
+
+			const int32 BaseIndex = Vertices.Num();
+			for (const FProcMeshVertex& Vertex : Section->ProcVertexBuffer)
+			{
+				Vertices.Add(Vertex.Position);
+			}
+			for (const uint32 Index : Section->ProcIndexBuffer)
+			{
+				Triangles.Add(BaseIndex + static_cast<int32>(Index));
+			}
 		}
 
-		constexpr int32 Steps = 64;
-		float Volume = 0.0f;
-		for (int32 Step = 0; Step < Steps; ++Step)
-		{
-			const float Height = FMath::Lerp(BottomHeight, TopHeight, (static_cast<float>(Step) + 0.5f) / static_cast<float>(Steps));
-			const float OuterRadius = FBambooGeometry::RadiusAtHeight(Params, Height);
-			const float InnerRadius = FMath::Max(OuterRadius - Params.WallThickness, 0.0f);
-			Volume += UE_PI * (OuterRadius * OuterRadius - InnerRadius * InnerRadius) * (Length / static_cast<float>(Steps));
-		}
-
-		return Volume;
+		return FBambooGeometry::ComputeVolume(Vertices, Triangles);
 	}
 }
 
@@ -79,24 +84,15 @@ ABambooCutPiece::ABambooCutPiece()
 	PieceMesh->SetCollisionResponseToAllChannels(ECR_Block);
 }
 
-void ABambooCutPiece::InitPiece(const FBambooStalkParams& InParams, const FBambooCutPlane& Plane, const FBambooCutImpact& Impact,
-	const TArray<UMaterialInterface*>& SectionMaterials)
+void ABambooCutPiece::InitPiece(TArray<FBambooMeshSection>&& Sections, const FBambooCutImpact& Impact,
+	const TArray<UMaterialInterface*>& SectionMaterials, const FBambooCutPlane& LocalPlane)
 {
-	// 本地原点取切口在轴心处的高度
-	const float OriginHeight = Plane.AxisHeight();
-	if (!ensureMsgf(OriginHeight >= 0.0f && OriginHeight < InParams.Height, TEXT("Bamboo cut piece needs a cut below the tip.")))
+	if (!FBambooGeometry::HasGeometry(Sections))
 	{
 		return;
 	}
 
-	TArray<FBambooMeshSection> Sections;
-	FBambooGeometry::BuildSection(InParams, 0.0f, InParams.Height, Sections, OriginHeight,
-		FBambooGeometry::ECutSide::Bottom, &Plane);
-	if (Sections[FBambooGeometry::SectionOuterWall].Vertices.Num() == 0)
-	{
-		return;
-	}
-
+	const float VolumeCubicCm = FBambooGeometry::ComputeVolume(Sections);
 	FBambooGeometry::ApplyToComponent(PieceMesh, Sections);
 
 	// 复用竹子本体的材质，断口与竹身才和原来一致
@@ -108,12 +104,12 @@ void ABambooCutPiece::InitPiece(const FBambooStalkParams& InParams, const FBambo
 		}
 	}
 
-	SetupPhysics(InParams, Impact, &Plane);
+	SetupPhysics(VolumeCubicCm, Impact, &LocalPlane);
 	SetLifeSpan(LifeSpanSeconds);
 }
 
-bool ABambooCutPiece::InitPieceFromComponent(UProceduralMeshComponent* SourceMesh, const FBambooStalkParams& InParams,
-	const FBambooCutPlane& Plane, const FBambooCutImpact& Impact)
+bool ABambooCutPiece::InitPieceFromComponent(UProceduralMeshComponent* SourceMesh, const FBambooCutImpact& Impact,
+	const FBambooCutPlane& LocalPlane)
 {
 	if (!IsValid(SourceMesh))
 	{
@@ -142,12 +138,12 @@ bool ABambooCutPiece::InitPieceFromComponent(UProceduralMeshComponent* SourceMes
 		return false;
 	}
 
-	SetupPhysics(InParams, Impact, &Plane);
+	SetupPhysics(ComputeComponentVolume(PieceMesh), Impact, &LocalPlane);
 	SetLifeSpan(LifeSpanSeconds);
 	return true;
 }
 
-void ABambooCutPiece::SetupPhysics(const FBambooStalkParams& InParams, const FBambooCutImpact& Impact, const FBambooCutPlane* Plane)
+void ABambooCutPiece::SetupPhysics(float VolumeCubicCm, const FBambooCutImpact& Impact, const FBambooCutPlane* LocalPlane)
 {
 	// 程序化网格默认是复杂碰撞（trimesh）：引擎不会把 ComplexAsSimple 的刚体当动态物体模拟，
 	// SetSimulatePhysics 只会打一条警告然后什么也不做。所以换成凸包简单碰撞。
@@ -156,13 +152,11 @@ void ABambooCutPiece::SetupPhysics(const FBambooStalkParams& InParams, const FBa
 
 	PieceMesh->SetSimulatePhysics(true);
 
-	// 凸包是实心的，引擎按凸包算质量会把中空竹段当成实心柱，这里用真实壁体积覆盖
-	const float CutHeight = Plane ? FMath::Clamp(Plane->AxisHeight(), 0.0f, InParams.Height) : 0.0f;
-	const float VolumeCm3 = ComputeWallVolume(InParams, CutHeight, InParams.Height);
-	const float MassKg = FMath::Max(VolumeCm3 * DensityGramsPerCubicCm / 1000.0f, 0.1f);
+	// 凸包是实心的，引擎按凸包算质量会把中空竹段当成实心柱，这里用网格本身的闭合体积覆盖
+	const float MassKg = FMath::Max(VolumeCubicCm * DensityGramsPerCubicCm / 1000.0f, 0.1f);
 	PieceMesh->SetMassOverrideInKg(NAME_None, MassKg, true);
 
-	ApplyImpulse(Impact, Plane);
+	ApplyImpulse(Impact, LocalPlane);
 }
 
 TArray<FVector> ABambooCutPiece::CollectPiecePoints()
@@ -191,7 +185,7 @@ TArray<FVector> ABambooCutPiece::CollectPiecePoints()
 	return Points;
 }
 
-void ABambooCutPiece::ApplyImpulse(const FBambooCutImpact& Impact, const FBambooCutPlane* Plane)
+void ABambooCutPiece::ApplyImpulse(const FBambooCutImpact& Impact, const FBambooCutPlane* LocalPlane)
 {
 	// 冲击力：按剑速换算初速度，冲量作用在切口处的命中点上，偏离质心自然带出翻滚
 	const FVector Direction = Impact.Direction.GetSafeNormal();
@@ -205,10 +199,10 @@ void ABambooCutPiece::ApplyImpulse(const FBambooCutImpact& Impact, const FBamboo
 
 	// 命中点可能略微偏离切面，先投影到切面上，避免力臂长得离谱
 	FVector LocalImpulsePoint = PieceTransform.InverseTransformPosition(Impact.Point);
-	if (Plane)
+	if (LocalPlane)
 	{
-		const FVector PlaneNormal = Plane->Normal.GetSafeNormal();
-		LocalImpulsePoint -= PlaneNormal * FVector::DotProduct(LocalImpulsePoint - Plane->Point, PlaneNormal);
+		const FVector PlaneNormal = LocalPlane->Normal.GetSafeNormal();
+		LocalImpulsePoint -= PlaneNormal * FVector::DotProduct(LocalImpulsePoint - LocalPlane->Point, PlaneNormal);
 	}
 	const FVector ImpulsePoint = PieceTransform.TransformPosition(LocalImpulsePoint);
 

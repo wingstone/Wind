@@ -23,6 +23,7 @@ public class WeatherSystem : ModuleRules
 			"Slate",
 			"SlateCore",
 			"DeveloperSettings",
+			"ProceduralMeshComponent",
 		});
 	}
 }

@@ -23,6 +23,19 @@ static FAutoConsoleCommand GEyeIrisNormalCommand(
     }),
     ECVF_Cheat);
 
+static FAutoConsoleCommand GFogSupportsSkyLightCaptureAffectsHeightFogInScatteringCommand(
+    TEXT("Fog.SupportsSkyLightCaptureAffectsHeightFogInScattering"),
+    TEXT("运行时设置 r.SupportsSkyLightCaptureAffectsHeightFogInScattering。用法: Fog.SupportsSkyLightCaptureAffectsHeightFogInScattering 0|1"),
+    FConsoleCommandWithArgsDelegate::CreateLambda([](const TArray<FString>& Args)
+    {
+        const int32 Value = Args.Num() > 0 ? FCString::Atoi(*Args[0]) : 1;
+        if (IConsoleVariable* CVar = IConsoleManager::Get().FindConsoleVariable(TEXT("r.SupportsSkyLightCaptureAffectsHeightFogInScattering")))
+        {
+            CVar->Set(Value, ECVF_SetByCode);
+        }
+    }),
+    ECVF_Cheat);
+
 AFPSDisplayActor::AFPSDisplayActor()
 {
 	PrimaryActorTick.bCanEverTick = true;

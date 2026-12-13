@@ -38,14 +38,26 @@ void ABambooStalk::OnConstruction(const FTransform& Transform)
 {
 	Super::OnConstruction(Transform);
 
-	if (!bCut)
+	bCut = Cuts.Num() > 0;
+	RemainingHeight = Cuts.Num() > 0 ? ComputeRemainingHeight() : Params.Height;
+	RebuildMesh();
+}
+
+bool ABambooStalk::CanBeCut() const
+{
+	// 只剩根部那一小截就不再掉东西了
+	if (RemainingHeight <= MinStumpHeight + KINDA_SMALL_NUMBER)
 	{
-		RemainingHeight = Params.Height;
-		RebuildMesh(0.0f, Params.Height);
-		return;
+		return false;
 	}
 
-	RebuildMesh(0.0f, Params.Height, FBambooGeometry::ECutSide::Top);
+	const UWorld* World = GetWorld();
+	if (!World)
+	{
+		return true;
+	}
+
+	return static_cast<float>(World->GetTimeSeconds()) - LastCutTime >= CutCooldown;
 }
 
 ABambooCutPiece* ABambooStalk::Cut(float CutHeight, FVector FallDirection, float ImpactSpeed)
@@ -66,7 +78,7 @@ ABambooCutPiece* ABambooStalk::CutAtLocation(FVector WorldLocation, FVector Fall
 
 ABambooCutPiece* ABambooStalk::CutAlongPlane(FVector WorldPoint, FVector WorldNormal, FVector FallDirection, float ImpactSpeed)
 {
-	if (bCut)
+	if (!CanBeCut())
 	{
 		return nullptr;
 	}
@@ -94,35 +106,41 @@ ABambooCutPiece* ABambooStalk::CutAlongPlane(FVector WorldPoint, FVector WorldNo
 	Plane.Normal.Z = FMath::Max(Plane.Normal.Z, MinCutNormalZ);
 	Plane.Normal.Normalize();
 
-	// 切口必须落在竹子内部：太低抬一点，太高压一点
+	// 下刀的对象是"已经砍过几刀之后还立着的那一段"，前面每一刀都已经在几何里了
+	TArray<FBambooMeshSection> StandingSections;
+	BuildStandingSections(StandingSections);
+	if (!FBambooGeometry::HasGeometry(StandingSections))
+	{
+		return nullptr;
+	}
+
+	// 切口必须留在还立着的那一段里：太低就把平面整体抬到 MinStumpHeight 之上
 	float MinHeight = 0.0f;
 	float MaxHeight = 0.0f;
-	FBambooGeometry::GetCutHeightRange(Params, Plane, MinHeight, MaxHeight);
-
+	FBambooGeometry::GetPlaneHeightRange(StandingSections, Plane, MinHeight, MaxHeight);
 	if (MinHeight < MinStumpHeight)
 	{
 		Plane.Point.Z += MinStumpHeight - MinHeight;
-		FBambooGeometry::GetCutHeightRange(Params, Plane, MinHeight, MaxHeight);
 	}
 
-	if (MaxHeight > Params.Height - MinPieceLength)
+	const float AxisHeight = Plane.AxisHeight();
+
+	// 树桩留下法线负侧，倒下的那一段是正侧；两半用的是同一个平面，切口形状完全一致
+	// 断面 UV 按切口处的外壁半径归一化，和管壁、隔膜共用同一套圆盘投影
+	const float CapDiscRadius = FMath::Max(FBambooGeometry::RadiusAtHeight(Params, AxisHeight), 0.1f);
+	TArray<FBambooMeshSection> StumpSections;
+	TArray<FBambooMeshSection> PieceSections;
+	FBambooGeometry::ClipByPlane(StandingSections, Plane, false, 0.0f, CapDiscRadius, StumpSections);
+	FBambooGeometry::ClipByPlane(StandingSections, Plane, true, AxisHeight, CapDiscRadius, PieceSections);
+
+	// 这一刀没碰到还立着的那一段（比如砍在上一刀留下的断口上方）：什么都不发生
+	if (!FBambooGeometry::HasGeometry(StumpSections) || !FBambooGeometry::HasGeometry(PieceSections))
 	{
-		Plane.Point.Z -= MaxHeight - (Params.Height - MinPieceLength);
-		FBambooGeometry::GetCutHeightRange(Params, Plane, MinHeight, MaxHeight);
+		return nullptr;
 	}
 
-	if (MinHeight < 0.0f || MaxHeight > Params.Height)
-	{
-		// 倾斜得太夸张，退回水平切，保证一定能断开
-		const float AxisHeight = FMath::Clamp(Plane.AxisHeight(), MinStumpHeight, Params.Height - MinPieceLength);
-		Plane.Normal = FVector::UpVector;
-		Plane.Point = FVector(0.0f, 0.0f, AxisHeight);
-	}
-
-	CutPlane = Plane;
-	bCut = true;
-	RemainingHeight = Plane.AxisHeight();
-	RebuildMesh(0.0f, Params.Height, FBambooGeometry::ECutSide::Top);
+	RegisterCut(Plane, CapDiscRadius);
+	FBambooGeometry::ApplyToComponent(StalkMesh, StumpSections);
 
 	UWorld* World = GetWorld();
 	if (!World)
@@ -135,7 +153,7 @@ ABambooCutPiece* ABambooStalk::CutAlongPlane(FVector WorldPoint, FVector WorldNo
 	SpawnParameters.SpawnCollisionHandlingOverride = ESpawnActorCollisionHandlingMethod::AlwaysSpawn;
 
 	// 上半段沿用原竹子的变换，只是整体抬到切口高度；切口本身就是它的网格原点
-	const FTransform PieceTransform = Transform * FTransform(FVector(0.0f, 0.0f, RemainingHeight));
+	const FTransform PieceTransform = Transform * FTransform(FVector(0.0f, 0.0f, AxisHeight));
 
 	ABambooCutPiece* Piece = World->SpawnActor<ABambooCutPiece>(
 		ABambooCutPiece::StaticClass(), PieceTransform, SpawnParameters);
@@ -158,21 +176,67 @@ ABambooCutPiece* ABambooStalk::CutAlongPlane(FVector WorldPoint, FVector WorldNo
 	Impact.Direction = FallDirection;
 	Impact.Speed = FMath::Max(ImpactSpeed, 0.0f);
 
-	Piece->InitPiece(Params, Plane, Impact, SectionMaterials);
+	// 断竹网格已经以切口为原点，切面在它的本地空间里就是过原点的那张平面
+	FBambooCutPlane PieceLocalPlane = Plane;
+	PieceLocalPlane.Point = Plane.Point - FVector(0.0f, 0.0f, AxisHeight);
+
+	Piece->InitPiece(MoveTemp(PieceSections), Impact, SectionMaterials, PieceLocalPlane);
 	return Piece;
 }
 
-void ABambooStalk::RebuildMesh(float BottomHeight, float TopHeight, FBambooGeometry::ECutSide CutSide)
+void ABambooStalk::BuildStandingSections(TArray<FBambooMeshSection>& OutSections) const
+{
+	FBambooGeometry::BuildSection(Params, 0.0f, Params.Height, OutSections);
+
+	// 每一刀都只留下自己平面下方的部分，所以依次裁一遍就是现在还立着的那一段
+	for (const FCutRecord& Cut : Cuts)
+	{
+		if (!Cut.Plane.IsValid())
+		{
+			continue;
+		}
+
+		TArray<FBambooMeshSection> Clipped;
+		FBambooGeometry::ClipByPlane(OutSections, Cut.Plane, false, 0.0f, Cut.CapDiscRadius, Clipped);
+		OutSections = MoveTemp(Clipped);
+	}
+}
+
+float ABambooStalk::ComputeRemainingHeight() const
+{
+	float Height = Params.Height;
+	for (const FCutRecord& Cut : Cuts)
+	{
+		Height = FMath::Min(Height, static_cast<float>(Cut.Plane.AxisHeight()));
+	}
+	return Height;
+}
+
+void ABambooStalk::RegisterCut(const FBambooCutPlane& Plane, float CapDiscRadius)
+{
+	FCutRecord& Record = Cuts.AddDefaulted_GetRef();
+	Record.Plane = Plane;
+	Record.CapDiscRadius = CapDiscRadius;
+
+	bCut = true;
+	RemainingHeight = ComputeRemainingHeight();
+
+	const UWorld* World = GetWorld();
+	if (World)
+	{
+		LastCutTime = static_cast<float>(World->GetTimeSeconds());
+	}
+}
+
+void ABambooStalk::RebuildMesh()
 {
 	if (!StalkMesh)
 	{
 		return;
 	}
 
-	const FBambooCutPlane* Plane = CutSide == FBambooGeometry::ECutSide::None ? nullptr : &CutPlane;
-
 	TArray<FBambooMeshSection> Sections;
-	FBambooGeometry::BuildSection(Params, BottomHeight, TopHeight, Sections, 0.0f, CutSide, Plane);
+	BuildStandingSections(Sections);
 	FBambooGeometry::ApplyToComponent(StalkMesh, Sections);
 }
 
@@ -203,6 +267,12 @@ ABambooCutPiece* ABambooStalk::CutWithEngineSlice(FVector WorldPoint, FVector Wo
 	Plane.Point = Transform.InverseTransformPosition(WorldPoint);
 	Plane.Normal = Normal;
 
+	// 这一刀同样不能砍到根部：把平面整体平移到 [MinStumpHeight, 剩余高度 - 最短断竹] 之间
+	const float MaxCutHeight = FMath::Max(RemainingHeight - MinPieceLength, MinStumpHeight);
+	const float AxisHeight = FMath::Clamp(static_cast<float>(Plane.AxisHeight()), MinStumpHeight, MaxCutHeight);
+	Plane.Point.Z += AxisHeight - Plane.AxisHeight();
+	WorldPoint = Transform.TransformPosition(Plane.Point);
+
 	// SliceProceduralMesh 把法线正侧的几何留在原组件里，所以传反向法线：竹子留下下半段
 	const FVector SliceNormal = Transform.TransformVectorNoScale(-Normal).GetSafeNormal();
 
@@ -221,9 +291,8 @@ ABambooCutPiece* ABambooStalk::CutWithEngineSlice(FVector WorldPoint, FVector Wo
 		return nullptr;
 	}
 
-	bCut = true;
-	CutPlane = Plane;
-	RemainingHeight = Plane.AxisHeight();
+	// 引擎是直接在组件上原地切的，所以树桩本身已经更新好了，这里只需要记账
+	RegisterCut(Plane, FMath::Max(FBambooGeometry::RadiusAtHeight(Params, AxisHeight), 0.1f));
 
 	FActorSpawnParameters SpawnParameters;
 	SpawnParameters.Owner = this;
@@ -244,7 +313,7 @@ ABambooCutPiece* ABambooStalk::CutWithEngineSlice(FVector WorldPoint, FVector Wo
 	Impact.Direction = FallDirection;
 	Impact.Speed = FMath::Max(ImpactSpeed, 0.0f);
 
-	if (!Piece->InitPieceFromComponent(OtherHalf, Params, Plane, Impact))
+	if (!Piece->InitPieceFromComponent(OtherHalf, Impact, Plane))
 	{
 		Piece->Destroy();
 		return nullptr;

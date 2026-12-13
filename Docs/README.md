@@ -128,12 +128,38 @@
 
 - **中空管壁**：外壁 + 内壁 + 上下环状切口（露出壁厚），不是封死的实心柱；
 - **节环**：每个内部节点一处高斯隆起，节附近额外加密采样以保住节环形状；
-- **节内隔膜**：每个内部节点上的一块薄盘，从切口看进去能看到；
+- **节内隔膜**：每个内部节点上的一块薄盘，从切口看进去能看到；盘面靠内壁处用一段圆弧倒角平滑地长进竹壁，不是一道直角接口；
 - **自然感**：梢部收细 10%，叠加低频正弦的半径起伏与角度抖动，避免机械感。
 
 网格分成三个材质槽，可直接挂不同材质：`0` 竹青外壁、`1` 内壁、`2` 切口截面（上下环带 + 节内隔膜）。顶点色也已按这三类写入（`OuterColor` / `InnerColor` / `CutColor`），法线、UV、切线都齐。
 
+UV 只有两条约定，贴图必须照着来（[BambooTypes.h](../Source/Wind/Bamboo/BambooTypes.h) 的 `CutFaceUV`）：
+
+- **管壁（槽 0/1）**：`U` 绕竹筒一圈（0..1，默认一圈 31.4 cm），`V` 是**节数**（= 高度 / 节间高度），所以每过 `V = 1` 正好是一个节间、且 `V` 取整的地方就是节——外壁贴图把节环画在 `V = 0 / 1` 的接缝上，就能和几何里的节环隆起严格对齐。
+- **所有横切口（槽 2）**：竹筒两端的环带、砍断后新生成的封口、节内隔膜，统统用 `0.5 + 0.5 * (X, Y) / 外壁半径` 的**圆盘投影**——管壁断面环固定落在圆盘的 `0.44..0.5`（半径 5 cm、壁厚 0.6 cm），隔膜占中心的 `0..0.44`，斜切时也一样。
+
+### 程序化贴图
+
+外竹壁与竹截面的贴图由 [Tools/generate_bamboo_textures.py](../Tools/generate_bamboo_textures.py) 生成，输出到工程根下的 `Wind/Textures/Bamboo`（**在 `Content` 之外**，属于美术用的源图，不会被 UE 内容浏览器扫描；要让游戏里用上，把它们导入到内容目录即可）。默认参数下没有外部依赖，只用到标准库：
+
+```
+python Tools\generate_bamboo_textures.py                          # 全部重生成（默认 5 cm 半径、500 cm 高、8 个节）
+python Tools\generate_bamboo_textures.py --seed 7 --bump 1.5      # 换一根竹子 / 加强法线
+python Tools\generate_bamboo_textures.py --height 500 --nodes 8   # 换节间长度：一个 V = 一个节间
+python Tools\generate_bamboo_textures.py --bay 62.5               # 直接指定节间长度（厘米）
+python Tools\generate_bamboo_textures.py --only cut --cut-size 512
+```
+
+| 贴图 | 说明 |
+| --- | --- |
+| `T_BambooOuter_{D,N,ORM}` | 外竹壁（竹青）。U 方向绕一圈、V 方向**一个单位一个节间**，两个方向都能无缝平铺。节间是纵向纤维的明暗、竹粉斑与细暗纹（法线只沿 U 起伏，纤维本来就沿 V 连续）；**节环画在 V = 0 / 1 的接缝上**，所以每一节都能对上几何的隆起：整圈偏暗偏褐的节环 + 断断续续的蜡质节脊 + 上下两道竹箨痕 + 节内的横向细纹与颗粒斑点，颜色和高度都随绕圈方向的噪声起伏，不会出现一条死板的直色带。 |
+| `T_BambooCut_{D,N,ORM}` | 竹截面（断面）。截面 UV 是 `0.5 + 0.5 * (x,y)/R` 的平面投影，所以这张图是一张**圆盘**：外圈一圈薄薄的竹青侧壁，往里是维管束断面点（成片的疏密不均），中心（节内隔膜）更浅更干净。 |
+
+尺寸不是随手定的：外壁贴图按 `周长 : 节间` 取高宽比（默认半径 5 cm、节间 62.5 cm → 512×1016），这样横竖方向的贴图密度一致、纤维不会被拉长，一个 V 也正好是一个节间。换 `Height`/`NodeCount` 时记得用 `--height/--nodes` 重新生成一次，节环位置才对得上。材质槽 `0`（竹青外壁）用 `T_BambooOuter_*`、材质槽 `2`（切口截面 + 节内隔膜）用 `T_BambooCut_*`；导入 UE 时 `_D` 用 sRGB、`_N` 压缩设为 Normalmap、`_ORM` 关掉 sRGB（R=AO、G=Roughness、B=Metallic）。法线按网格的自定义切线基（`TangentX` 沿角度、切线 Y = `cross(N, T)` 指向 +Z）生成，绿通道对应 +V。
+
 所有形状只由**绝对高度**决定，所以从任意高度砍断，切口两侧的半径、节环与纹理都能对上；砍下的那半段以切口为网格原点，和树桩严丝合缝。
+
+砍断用的是一个**与圆柱无关的平面裁剪**（`FBambooGeometry::ClipByPlane`）：先把整根竹子建成闭合三角网格，再逐三角形沿平面切开，把切口线段串成闭环投影到平面上三角化，最后按平面封口。它只认三角形与平面的关系，所以中空管壁、节环与节内隔膜都会被同一条平面切开，切口落在平面上、两半共享同一圈边界点。
 
 `ABambooStalk`
 
@@ -147,20 +173,23 @@
 | `Params.StepsPerBay` | 10 | 每个节间的纵向采样数，决定竹杆本身的光滑度。 |
 | `Params.TaperRatio` | 0.1 | 梢部收缩比例。 |
 | `Params.CollarStrength` / `CollarWidth` | 0.075 / 1.8 | 节环隆起高度与主隆起宽度。 |
+| `Params.DiaphragmFilletRadius` | 0.7 | 节内隔膜与内壁交接处的倒角半径，越大过渡越缓；`0` 退回直角硬边接口。 |
 | `Params.OuterColor` / `InnerColor` / `CutColor` | 竹青 / 竹黄 / 断面 | 三个材质槽的顶点色。 |
-| `bUseCustomCutMesh` | true | 切法开关：`true` 用本项目自带的切面几何；`false` 用 `UKismetProceduralMeshLibrary::SliceProceduralMesh`。 |
+| `bUseCustomCutMesh` | true | 切法开关：`true` 用本项目的平面裁剪；`false` 用 `UKismetProceduralMeshLibrary::SliceProceduralMesh`。 |
+| `CutCooldown` | 0.2 | 两刀之间的最短间隔（秒），防止同一次挥砍在相邻几帧里连续剁出好几段。 |
 
 砍法两种：
 
-- 玩法代码调 `Cut(CutHeight, FallDirection)`（本地空间高度，水平切）、`CutAtLocation(WorldLocation, FallDirection)`（世界坐标命中点，水平切）或 `CutAlongPlane(WorldPoint, WorldNormal, FallDirection)`（任意斜切面）；三者都可以再带一个 `ImpactSpeed`（厘米/秒）当砍击速度，断竹的冲量就按它算。第二次调用直接返回 `nullptr`。
+- 玩法代码调 `Cut(CutHeight, FallDirection)`（本地空间高度，水平切）、`CutAtLocation(WorldLocation, FallDirection)`（世界坐标命中点，水平切）或 `CutAlongPlane(WorldPoint, WorldNormal, FallDirection)`（任意斜切面）；三者都可以再带一个 `ImpactSpeed`（厘米/秒）当砍击速度，断竹的冲量就按它算。
+- **砍过的树桩还能继续砍**：每一刀的平面都被记下来，下一刀是在"已经被前面几刀裁过的那一段"上再切一次，所以可以一节一节往下剁，砍下来的就是两刀之间那段。只剩 `MinStumpHeight`（10 cm）那么一小截、砍在上一刀留下的断口上方、或者距上一刀不到 `CutCooldown` 时返回 `nullptr`。`IsCut()` 只表示"被砍过"，判断能不能下刀请用 `CanBeCut()`。
 - **用剑砍**：`ABambooSword` 每帧把刀身 Box 从上一帧的变换扫到当前帧的变换（`SweepMultiByChannel`），刀梢速度超过 `MinCutSpeed` 才判定；扫到竹子时，**切面 = 刀身长轴与刀身在该点的运动方向张成的平面**，所以横向挥是平口、斜着削就是斜口，倒向取运动方向的水平分量（竖直劈砍时退化成"从剑指向竹子"）。
 
-切口是真正的平面：几何按切面与每根母线求交，树桩与掉下的那一段共享同一圈边界点，拼回去严丝合缝；两段各自的环状截面也都落在该平面上。切面太竖（法线竖直分量 < 0.35）时会被夹回接近水平，保证竹子还能整段分离。
+切口是真正的平面：几何沿切面被裁成两半，树桩与掉下的那一段共享同一圈边界点，拼回去严丝合缝；两段各自的断面也都落在该平面上（管壁的环带、节内隔膜与节环一视同仁）。切面太竖（法线竖直分量 < 0.35）时会被夹回接近水平，切口越界时整体平移到竹子内部，保证竹子还能整段分离。
 
 **两种切法**由 `bUseCustomCutMesh` 切换（默认开启）：
 
-- **开启**：走上面这条自定义几何，斜切面精确、切口是中空的环、两段边界完全一致。
-- **关闭**：直接调 `UKismetProceduralMeshLibrary::SliceProceduralMesh` 把整块程序化网格切开。它把**法线正侧**留在原组件里，所以内部传的是反向法线（竹子留下下半段）；切出来的另一半几何被搬进 `ABambooCutPiece`，材质、冲量、生命周期沿用同一条路。代价是引擎切片会把切口封成实心（中空的内圈也被填上），也没有节环/斜口的额外修形——正好可以用来做对照。
+- **开启**：走上面这条平面裁剪，斜切面精确、切口是中空的环、竹节也会被一起切开，两段边界完全一致。
+- **关闭**：直接调 `UKismetProceduralMeshLibrary::SliceProceduralMesh` 把整块程序化网格切开。它把**法线正侧**留在原组件里，所以内部传的是反向法线（竹子留下下半段）；切出来的另一半几何被搬进 `ABambooCutPiece`，材质、冲量、生命周期沿用同一条路。代价是引擎切片会把切口封成实心（中空的内圈也被填上），也没有节环/隔膜的额外处理——正好可以用来做对照。
 
 断竹的材质从竹子本体的 3 个材质槽原样复制，断口看起来和原来一致。物理这边不是"给个固定初速度"：冲量 = 质量 × 剑速 × `ImpactSpeedScale`，作用点取命中点在切面上的投影，所以砍得越快飞得越远、转得越猛，命中点偏离轴心时还会自然带出翻滚。
 
@@ -171,7 +200,7 @@
 | `LifeSpanSeconds` | 8 | 倒下后存活时间，到点自动销毁。 |
 | `ImpactSpeedScale` | 0.4 | 剑速换算成断竹初速度的比例。 |
 | `MinLaunchSpeed` / `MaxLaunchSpeed` | 60 / 1200 | 初速度的下限/上限（厘米/秒），防止轻碰不动或极速击飞。 |
-| `DensityGramsPerCubicCm` | 0.7 | 竹材密度，用来按中空管壁的真实体积算质量。 |
+| `DensityGramsPerCubicCm` | 0.7 | 竹材密度，用来按网格闭合体积（真实竹材体积）算质量。 |
 
 一个坑：`UProceduralMeshComponent` 默认用 ComplexAsSimple（trimesh）碰撞，而引擎不会把这种刚体当动态物体——`SetSimulatePhysics` 只会在 PIE 里打一条 `Trying to simulate physics on ... but it has ComplexAsSimple collision` 然后什么都不做。所以断竹会先关掉 `bUseComplexAsSimpleCollision`、沿高度切成 8 段凸包当简单碰撞，再开物理；质量也不能用引擎按凸包算出的值（凸包是实心的，会把中空竹段算成几十公斤的实心柱），而是按网格闭合体积 × `DensityGramsPerCubicCm` 覆盖。
 
@@ -188,7 +217,7 @@
 
 倒下的那段不是动画：网格建好后直接 `SetSimulatePhysics(true)`，之后的质量、坡度、碰撞都交给物理。
 
-几何生成是纯函数（`FBambooGeometry`），自动化测试 `Wind.Bamboo.Geometry.*` 校验分段完整性、壁厚、节环隆起、节内隔膜、"砍断后切口两侧一致、掉落段以切口为原点"，以及斜切面下两段分别落在平面两侧且共享同一圈切口边界，不需要起世界；`Wind.Bamboo.Sword.BladeShape` 校验剑确实是一条从握把伸出的细长 Box。
+几何生成与裁剪都是纯函数（`FBambooGeometry`），自动化测试 `Wind.Bamboo.Geometry.*` 校验分段完整性、壁厚、节环隆起、节内隔膜，以及平面裁剪的性质：整根竹子与切出来的两半都是闭合且绕向一致的网格、两半分别躺在平面两侧、体积加起来等于切之前的体积、穿过竹节的斜切面会在隔膜上留下断面，不需要起世界。
 
 
 

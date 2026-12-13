@@ -145,8 +145,9 @@ void ABambooSword::SweepBlade(float DeltaSeconds)
 		for (const FHitResult& Hit : Hits)
 		{
 			ABambooStalk* Stalk = Cast<ABambooStalk>(Hit.GetActor());
-			if (!IsValid(Stalk) || Stalk->IsCut())
+			if (!IsValid(Stalk) || !Stalk->CanBeCut())
 			{
+				// 砍过的树桩还能继续砍，CanBeCut 会挡掉太矮的残桩和同一次挥砍里的重复命中
 				continue;
 			}
 
@@ -168,7 +169,7 @@ void ABambooSword::SweepBlade(float DeltaSeconds)
 
 void ABambooSword::CutBamboo(ABambooStalk* Stalk, const FVector& ImpactPoint, const FVector& MotionVelocity)
 {
-	if (!IsValid(Stalk) || Stalk->IsCut() || !BladeBox)
+	if (!IsValid(Stalk) || !Stalk->CanBeCut() || !BladeBox)
 	{
 		return;
 	}
