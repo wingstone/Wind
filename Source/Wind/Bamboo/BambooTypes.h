@@ -133,11 +133,12 @@ struct FBambooMeshSection
  */
 struct FBambooGeometry
 {
-	/** 三个材质槽在 FBambooMeshSection 数组中的下标。 */
+	/** 前三个槽必需，隔膜可选。 */
 	static constexpr int32 SectionOuterWall = 0;
 	static constexpr int32 SectionInnerWall = 1;
 	static constexpr int32 SectionCut = 2;
 	static constexpr int32 SectionCount = 3;
+	static constexpr int32 SectionDiaphragm = SectionCount;
 
 	/** 节环在指定高度上带来的半径放大比例。 */
 	static float NodeCollar(const FBambooStalkParams& Params, float Height);
@@ -145,27 +146,20 @@ struct FBambooGeometry
 	/** 指定高度处的**外壁**半径，含收缩、自然不规则与节环隆起。 */
 	static float RadiusAtHeight(const FBambooStalkParams& Params, float Height);
 
-	/**
-	 * 所有横切口（竹筒两端的环带、裁剪出来的封口、节内隔膜）共用的 UV：
-	 * 以竹轴为中心、外壁半径为 0.5 的平面投影，也就是 ``0.5 + 0.5 * (X, Y) / OuterRadius``。
-	 *
-	 * 这样管壁断面环永远落在贴图圆盘的 0.44..0.5（默认半径 5 cm、壁厚 0.6 cm），
-	 * 隔膜占住中间的 0..0.44，斜切时也不会跑偏——程序化贴图
-	 * ``Tools/generate_bamboo_textures.py`` 里的 ``T_BambooCut_*`` 就是按这条约定画的。
-	 */
+	/** 端面外圈的圆盘投影。内壁和隔膜边缘固定在 UV 半径 0.44。 */
 	static FVector2D CutFaceUV(float X, float Y, float OuterRadius);
 
 	/**
 	 * 生成 [BottomHeight, TopHeight] 区间内的一段中空竹筒（两端都是水平截面，不做任何裁剪）。
 	 * 顶点位于 Actor 本地空间，Z 就是绝对高度；区间退化时每一段都是空的。
 	 *
-	 * UV：管壁是「U 绕一圈 0..1、V = 绝对高度（米）」，横切口走 CutFaceUV。
+	 * 管壁 U 绕一圈，V 每节重复一次。切面内外环固定映射到 UV 半径 0.44 和 0.5。
 	 */
 	static void BuildSection(const FBambooStalkParams& Params, float BottomHeight, float TopHeight,
-		TArray<FBambooMeshSection>& OutSections);
+		TArray<FBambooMeshSection>& OutSections, bool bSeparateDiaphragm = false);
 
 	/**
-	 * 用平面把整段网格切成两半，并沿平面补上封口（写进 SectionCut 段）。
+	 * 沿平面裁剪并在 SectionCut 补上封口。边界无效时清空输出，由调用侧取消这一刀。
 	 *
 	 * 算法只用到三角形与平面的关系（逐三角形切成多边形 + 把切口线段串成闭环再三角化），
 	 * 与圆柱参数化无关：切口一定落在平面上，中空管壁、节环与节内隔膜都会被同一条平面切开，
@@ -173,10 +167,9 @@ struct FBambooGeometry
 	 *
 	 * bKeepNormalSide 为 true 时保留法线正侧（倒下的那一段），false 保留负侧（树桩）。
 	 * MeshOriginHeight 会从所有输出顶点的 Z 上减掉，让断竹以切口为网格原点。
-	 * CapDiscRadius 是新封口做 UV 用的外壁半径（走 CutFaceUV），取切口处的外壁半径即可。
 	 */
 	static void ClipByPlane(const TArray<FBambooMeshSection>& InSections, const FBambooCutPlane& Plane,
-		bool bKeepNormalSide, float MeshOriginHeight, float CapDiscRadius,
+		bool bKeepNormalSide, float MeshOriginHeight,
 		TArray<FBambooMeshSection>& OutSections);
 
 	/** 平面在网格上覆盖的最低 / 最高位置，用来确认切口落在竹子内部。 */

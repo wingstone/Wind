@@ -49,7 +49,7 @@ void MainCS(uint3 DispatchThreadId : SV_DispatchThreadID)
 	float3 UVW = (float3(DispatchThreadId) + 0.5) / Resolution;
 	float3 WorldPos = FieldOrigin + UVW * FieldExtent;
 
-	// Accumulate external forces from point/vortex wind sources
+	// Accumulate external forces from local wind sources
 	float3 TotalForce = float3(0, 0, 0);
 
 	for (uint i = 0; i < SourceCount; i++)
@@ -57,13 +57,9 @@ void MainCS(uint3 DispatchThreadId : SV_DispatchThreadID)
 		FGPUWindSource Source = WindSources[i];
 		float3 WindContribution = float3(0, 0, 0);
 
-		if (Source.WindType == WIND_TYPE_POINT)
+		if (Source.WindType == WIND_TYPE_OMNI || Source.WindType == WIND_TYPE_VORTEX)
 		{
-			WindContribution = ComputePointWind(Source, WorldPos, Time);
-		}
-		else if (Source.WindType == WIND_TYPE_VORTEX)
-		{
-			WindContribution = ComputeVortexWind(Source, WorldPos, Time);
+			WindContribution = ComputeCapsuleWind(Source, WorldPos);
 		}
 		else if (Source.WindType == WIND_TYPE_CYLINDER)
 		{

@@ -25,6 +25,8 @@ enum class EFluidSolverType : uint8
 	/** Mask Accumulate - Used for special effects, such as murky water or other visual effects */
 	MaskAccumulate UMETA(DisplayName = "Mask Accumulate"),
 
+	SnowDeformation UMETA(DisplayName = "Snow Deformation"),
+
 	/** Number of solver types. Keep last. */
 	Count UMETA(Hidden)
 };
@@ -183,6 +185,24 @@ struct FMAFluidConfig : public FFluid2DSolverConfigBase
 	float FadeFactor = 0.98f;
 };
 
+USTRUCT(BlueprintType)
+struct FFluid2DSnowConfig : public FFluid2DSolverConfigBase
+{
+	GENERATED_BODY()
+
+	FFluid2DSnowConfig()
+	{
+		GridSize = 1024;
+		WorldSize = 1600.f;
+	}
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Snow", meta=(ClampMin="0", Units="cm"))
+	float Thickness = 20.f;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Snow", meta=(ClampMin="0", Units="cm"))
+	float GroundTolerance = 5.f;
+};
+
 /**
  * Complete fluid configuration: one independent layer per solver type.
  *
@@ -196,9 +216,10 @@ struct FFluid2DFluidConfig
 
 	FFluid2DFluidConfig()
 	{
-		// Shallow water is the default layer; the other two are opt-in.
+		// Shallow water is the default layer; the others are opt-in.
 		NavierStokes.bEnabled = false;
 		MaskAccumulate.bEnabled = false;
+		SnowDeformation.bEnabled = false;
 	}
 
 	/** Master switch for every solver layer */
@@ -214,12 +235,16 @@ struct FFluid2DFluidConfig
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Fluid Simulation|Mask Accumulate")
 	FMAFluidConfig MaskAccumulate;
 
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Fluid Simulation|Snow")
+	FFluid2DSnowConfig SnowDeformation;
+
 	/** Configuration of the layer selected by InSolverType. */
 	const FFluid2DSolverConfigBase& GetSolverConfig(EFluidSolverType InSolverType) const
 	{
 		switch (InSolverType)
 		{
 		case EFluidSolverType::NavierStokes: return NavierStokes;
+		case EFluidSolverType::SnowDeformation: return SnowDeformation;
 		case EFluidSolverType::MaskAccumulate: return MaskAccumulate;
 		default: return ShallowWater;
 		}
@@ -230,6 +255,7 @@ struct FFluid2DFluidConfig
 		switch (InSolverType)
 		{
 		case EFluidSolverType::NavierStokes: return NavierStokes;
+		case EFluidSolverType::SnowDeformation: return SnowDeformation;
 		case EFluidSolverType::MaskAccumulate: return MaskAccumulate;
 		default: return ShallowWater;
 		}

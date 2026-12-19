@@ -46,6 +46,10 @@ public:
 	UPROPERTY(EditAnywhere, Category = WorldPartitionOfflineHeightMap, meta = (UIMin = "0", UIMax = "32"), AdvancedDisplay)
 	int32 ESMBlurRadius = 4;
 
+	/** Replace the center with the window maximum if at most this fraction is below the mean. Zero disables preprocessing. 2/3 also is good */
+	UPROPERTY(EditAnywhere, Category = WorldPartitionOfflineHeightMap, meta = (ClampMin = "0", ClampMax = "1"), AdvancedDisplay)
+	float ESMHighValueBelowMeanRatio = 0.0f;
+
 #if WITH_EDITORONLY_DATA
 	UPROPERTY(EditAnywhere, Category = WorldPartitionOfflineHeightMap, AdvancedDisplay)
 	bool bDebugHeightMapBound = false;
@@ -66,17 +70,11 @@ public:
 #if WITH_EDITORONLY_DATA
 	/**
 	 * Per-Tag visibility flags. Tags with value=false will be hidden when baking the offline heightmap.
-	 * Mirrors AWorldSettings::TagVisibilityMap. Populated lazily from KGDrawCommandTag::GetDisplayTagList().
+	 * Enter Actor Tags as keys. Any unchecked match excludes the actor from capture.
 	 */
 	UPROPERTY(EditAnywhere, Category = "Visibility Filter")
 	TMap<FString, bool> TagVisibilityMap;
 #endif
-
-	/** Apply this actor's TagVisibilityMap to the global FTagFilterManager. Called before each bake capture. */
-	void ApplyTagVisibility();
-
-	/** Restore default tag/mobility visibility (everything visible) after bake completes. */
-	void RestoreTagVisibility();
 
 	void UpdateShowFlags();
 
@@ -88,6 +86,9 @@ public:
 
 	UPROPERTY(VisibleAnywhere, Category = "WorldPartitionOfflineHeightMap")
 	TMap<FIntVector, TSoftObjectPtr<UTexture2D>> ESM_SubTexture; //key for tile id
+
+	UPROPERTY(VisibleAnywhere, Category = "WorldPartitionOfflineHeightMap")
+	TSoftObjectPtr<UTexture2D> GlobalOfflineHeightMap;
 
 	UPROPERTY(VisibleAnywhere, Category = "WorldPartitionOfflineHeightMap")
 	TSoftObjectPtr<UTexture2D> ESM_GlobalOfflineHeightMap;

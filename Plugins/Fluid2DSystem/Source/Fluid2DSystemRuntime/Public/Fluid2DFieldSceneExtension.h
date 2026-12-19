@@ -124,6 +124,17 @@ public:
 	virtual ISceneExtensionUpdater* CreateUpdater() override;
 	virtual ISceneExtensionRenderer* CreateRenderer(FSceneRendererBase& InSceneRenderer, const FEngineShowFlags& EngineShowFlags) override;
 
+	struct FSnowFrame
+	{
+		FTextureRHIRef Ground, Depth;
+		FVector4f GroundUV = FVector4f::Zero();
+		FVector2f Center = FVector2f::ZeroVector;
+		FVector2f HeightRange = FVector2f::ZeroVector;
+		float CaptureZ = 0;
+		float FarDepth = 0;
+	};
+	TOptional<FSnowFrame> PendingSnow;
+
 	void SetConfig_RenderThread(const FFluid2DFluidConfig& NewConfig);
 	void SetScrollOffset_RenderThread(EFluidSolverType SolverType, const FIntVector2& NewGridScrollOffset);
 	void SetInteractionsToApply_RenderThread(const TArray<FFluid2DInteractionData>& InteractionsToApply);

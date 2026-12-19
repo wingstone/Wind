@@ -12,6 +12,7 @@
 	"CanContainContent": true,
 	"IsExperimentalVersion": false,
 	"Installed": false,
+	"Plugins": [{ "Name": "OfflineHeightMap", "Enabled": true }],
 	"Modules": [
 		{
 			"Name": "Fluid2DSystemRuntime",

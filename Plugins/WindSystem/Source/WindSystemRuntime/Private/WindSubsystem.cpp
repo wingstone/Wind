@@ -259,7 +259,7 @@ void UWindSubsystem::UpdateWindField()
 		DirectionalData = DirectionalWindComponent->GetDirectionalData();
 	}
 
-	// Collect fluid source data (Point, Vortex)
+	// Collect local wind source data
 	TArray<FGPUWindSourceData> Sources;
 	Sources.Reserve(RegisteredSources.Num());
 
@@ -346,30 +346,36 @@ FWindSample UWindSubsystem::SampleWindAtLocation(FVector WorldPosition) const
 
 		switch (static_cast<EWindFieldSourceType>(GPUData.WindType))
 		{
-		case EWindFieldSourceType::Point:
-		{
-			FVector3f Delta = Pos - GPUData.Position;
-			float Distance = Delta.Length();
-			if (Distance < GPUData.Radius && Distance > KINDA_SMALL_NUMBER)
-			{
-				FVector3f Dir = Delta / Distance;
-				float NormDist = FMath::Clamp((Distance - GPUData.InnerRadius) / FMath::Max(GPUData.Radius - GPUData.InnerRadius, 1.0f), 0.0f, 1.0f);
-				float Atten = FMath::Pow(1.0f - NormDist, GPUData.FalloffExponent);
-				Result.WindVelocity += FVector(Dir * GPUData.Strength * Atten);
-			}
-			break;
-		}
+		case EWindFieldSourceType::Omni:
 		case EWindFieldSourceType::Vortex:
 		{
-			FVector3f Delta = Pos - GPUData.Position;
-			float HorizDist = FMath::Sqrt(Delta.X * Delta.X + Delta.Z * Delta.Z);
-			if (HorizDist < GPUData.Radius && HorizDist > KINDA_SMALL_NUMBER)
+			const FVector3f Delta = Pos - GPUData.Position;
+			const FVector3f Axis = GPUData.Direction;
+			const float SegmentHalf = GPUData.HalfHeight - GPUData.Radius;
+			const float Projection = FMath::Clamp(FVector3f::DotProduct(Delta, Axis), -SegmentHalf, SegmentHalf);
+			const FVector3f Offset = Delta - Axis * Projection;
+			const float Distance = Offset.Length();
+			if (Distance > GPUData.Radius || Distance < 0.001f)
 			{
-				FVector3f Tangent(-Delta.Z / HorizDist, 0.0f, Delta.X / HorizDist);
-				float OuterFade = 1.0f - FMath::Clamp(HorizDist / GPUData.Radius, 0.0f, 1.0f);
-				float InnerFade = FMath::Clamp(HorizDist / FMath::Max(GPUData.InnerRadius, 1.0f), 0.0f, 1.0f);
-				Result.WindVelocity += FVector(Tangent * GPUData.Strength * OuterFade * InnerFade);
+				break;
 			}
+
+			const float Range = GPUData.Radius - GPUData.InnerRadius;
+			const float T = Range > 0 ? FMath::Clamp((Distance - GPUData.InnerRadius) / Range, 0.0f, 1.0f) : 0.0f;
+			float Speed = GPUData.Strength * FMath::Pow(1.0f - T, GPUData.FalloffExponent);
+			FVector3f Dir = Offset / Distance;
+			if (Source->GetWindType() == EWindFieldSourceType::Vortex)
+			{
+				const FVector3f Tangent = FVector3f::CrossProduct(Axis, Offset);
+				const float AxisDistance = Tangent.Length();
+				if (AxisDistance < 0.001f)
+				{
+					break;
+				}
+				Dir = Tangent / AxisDistance;
+				Speed *= FMath::Min(AxisDistance / FMath::Max(GPUData.InnerRadius, 1.0f), 1.0f);
+			}
+			Result.WindVelocity += FVector(Dir * Speed);
 			break;
 		}
 		case EWindFieldSourceType::Cylinder:

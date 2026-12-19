@@ -39,6 +39,9 @@ public:
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Fluid Simulation", meta = (EditCondition = "SolverType == EFluidSolverType::MaskAccumulate", EditConditionHides))
 	FMAFluidConfig MaskAccumulate;
 
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Fluid Simulation", meta=(EditCondition="SolverType == EFluidSolverType::SnowDeformation", EditConditionHides))
+	FFluid2DSnowConfig SnowDeformation;
+
 	/** Configuration of the layer selected by SolverType. */
 	const FFluid2DSolverConfigBase& GetSolverConfig() const;
 

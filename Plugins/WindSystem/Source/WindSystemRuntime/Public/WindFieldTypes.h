@@ -11,7 +11,7 @@ UENUM(BlueprintType)
 enum class EWindFieldSourceType : uint8
 {
 	Directional = 0 UMETA(DisplayName = "Directional"),
-	Point       = 1 UMETA(DisplayName = "Point"),
+	Omni        = 1 UMETA(DisplayName = "Omni"),
 	Vortex      = 2 UMETA(DisplayName = "Vortex"),
 	Cylinder    = 3 UMETA(DisplayName = "Cylinder"),
 	CapsuleInteractive = 4 UMETA(DisplayName = "Capsule Interactive"),
@@ -40,7 +40,7 @@ struct FGPUWindSourceData
 	float     InnerRadius;       //  4 bytes  offset 32
 	float     FalloffExponent;   //  4 bytes  offset 36
 	uint32    WindType;          //  4 bytes  offset 40
-	float     HalfHeight;        //  4 bytes  offset 44  (Cylinder/Cone)
+	float     HalfHeight;        //  4 bytes  offset 44  (Cylinder/Cone or capsule including caps)
 	float     EndRadius;         //  4 bytes  offset 48  (Cylinder/Cone top radius)
 	float     Padding3;          //  4 bytes  offset 52  (CapsuleInteractive: AngularVelocity.Y)
 	float     Padding4;          //  4 bytes  offset 56  (CapsuleInteractive: AngularVelocity.Z)

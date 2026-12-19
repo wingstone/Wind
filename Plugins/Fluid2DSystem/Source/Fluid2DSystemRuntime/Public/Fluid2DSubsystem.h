@@ -79,7 +79,20 @@ public:
 
 	FFluid2DFieldSceneExtension* GetSceneExtension() const;
 
+	void RegisterSnowSource(class UFluid2DSnowInteractionComponent* Source);
+	void UnregisterSnowSource(class UFluid2DSnowInteractionComponent* Source);
+
 private:
+	void UpdateSnowCapture();
+	void ReleaseSnowCapture();
+	TArray<TWeakObjectPtr<class UFluid2DSnowInteractionComponent>> SnowSources;
+	TWeakObjectPtr<class AOfflineHeightMapActor> SnowGround;
+	TSharedPtr<struct FStreamableHandle> GroundLoad;
+	FVector4f GroundUV = FVector4f::Zero();
+
+	UPROPERTY(Transient)
+	TObjectPtr<class USceneCaptureComponent2D> SnowCapture;
+
 
 	UPROPERTY()
 	TArray<TObjectPtr<UFluid2DInteractionComponent>> RegisteredInteractionComponents;

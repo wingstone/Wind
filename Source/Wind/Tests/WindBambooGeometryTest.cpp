@@ -256,7 +256,7 @@ bool FBambooPlaneCutHalvesAreClosedTest::RunTest(const FString& Parameters)
 		for (const bool bKeepNormalSide : { false, true })
 		{
 			TArray<FBambooMeshSection> Half;
-			FBambooGeometry::ClipByPlane(Sections, Plane, bKeepNormalSide, 0.0f, FBambooGeometry::RadiusAtHeight(Params, Plane.AxisHeight()), Half);
+			FBambooGeometry::ClipByPlane(Sections, Plane, bKeepNormalSide, 0.0f, Half);
 			TestTrue(TEXT("Both halves have geometry"), FBambooGeometry::HasGeometry(Half));
 
 			const FBambooEdgeStats Stats = AnalyzeEdges(Half);
@@ -291,8 +291,8 @@ bool FBambooCutThroughNodeRingIsClosedTest::RunTest(const FString& Parameters)
 
 	TArray<FBambooMeshSection> Stump;
 	TArray<FBambooMeshSection> Piece;
-	FBambooGeometry::ClipByPlane(Sections, Plane, false, 0.0f, FBambooGeometry::RadiusAtHeight(Params, Plane.AxisHeight()), Stump);
-	FBambooGeometry::ClipByPlane(Sections, Plane, true, 0.0f, FBambooGeometry::RadiusAtHeight(Params, Plane.AxisHeight()), Piece);
+	FBambooGeometry::ClipByPlane(Sections, Plane, false, 0.0f, Stump);
+	FBambooGeometry::ClipByPlane(Sections, Plane, true, 0.0f, Piece);
 
 	TestEqual(TEXT("The stump has no open edges"), AnalyzeEdges(Stump).OpenEdges, 0);
 	TestEqual(TEXT("The piece has no open edges"), AnalyzeEdges(Piece).OpenEdges, 0);
@@ -325,8 +325,8 @@ bool FBambooPlaneCutVolumesAddUpTest::RunTest(const FString& Parameters)
 
 		TArray<FBambooMeshSection> Stump;
 		TArray<FBambooMeshSection> Piece;
-		FBambooGeometry::ClipByPlane(Sections, Plane, false, 0.0f, FBambooGeometry::RadiusAtHeight(Params, Plane.AxisHeight()), Stump);
-		FBambooGeometry::ClipByPlane(Sections, Plane, true, 0.0f, FBambooGeometry::RadiusAtHeight(Params, Plane.AxisHeight()), Piece);
+		FBambooGeometry::ClipByPlane(Sections, Plane, false, 0.0f, Stump);
+		FBambooGeometry::ClipByPlane(Sections, Plane, true, 0.0f, Piece);
 
 		const float StumpVolume = FBambooGeometry::ComputeVolume(Stump);
 		const float PieceVolume = FBambooGeometry::ComputeVolume(Piece);
@@ -359,8 +359,8 @@ bool FBambooDiaphragmIsCutAlongPlaneTest::RunTest(const FString& Parameters)
 
 	TArray<FBambooMeshSection> Stump;
 	TArray<FBambooMeshSection> Piece;
-	FBambooGeometry::ClipByPlane(Sections, Plane, false, 0.0f, FBambooGeometry::RadiusAtHeight(Params, Plane.AxisHeight()), Stump);
-	FBambooGeometry::ClipByPlane(Sections, Plane, true, 0.0f, FBambooGeometry::RadiusAtHeight(Params, Plane.AxisHeight()), Piece);
+	FBambooGeometry::ClipByPlane(Sections, Plane, false, 0.0f, Stump);
+	FBambooGeometry::ClipByPlane(Sections, Plane, true, 0.0f, Piece);
 
 	const FBambooCapArea StumpCap = MeasureCapArea(Stump, Plane, InnerRadius);
 	const FBambooCapArea PieceCap = MeasureCapArea(Piece, Plane, InnerRadius);
@@ -509,7 +509,7 @@ bool FBambooCutFaceUvTest::RunTest(const FString& Parameters)
 
 	// 断面：所有横切口（两端环带、隔膜、裁剪封口）都用 0.5 + 0.5 * 半径 / 外壁半径 的圆盘投影，
 	// 管壁断面环因此压在圆盘的 0.44..0.5 上，正好对上 T_BambooCut_* 画的那一圈
-	const float InnerUVRadius = 0.5f * (Params.BaseRadius - Params.WallThickness) / Params.BaseRadius;
+	constexpr float InnerUVRadius = 0.44f;
 
 	auto MaxCapRadius = [](const TArray<FVector2D>& UVs) -> float
 	{
@@ -545,16 +545,21 @@ bool FBambooCutFaceUvTest::RunTest(const FString& Parameters)
 	for (const bool bKeepNormalSide : { false, true })
 	{
 		TArray<FBambooMeshSection> Half;
-		FBambooGeometry::ClipByPlane(Sections, Plane, bKeepNormalSide, 0.0f,
-			FBambooGeometry::RadiusAtHeight(Params, Plane.AxisHeight()), Half);
+		FBambooGeometry::ClipByPlane(Sections, Plane, bKeepNormalSide, 0.0f, Half);
 
 		// 封口落在圆盘的管壁环带上：外圈到 0.5、内圈到 0.44（不是跑到贴图角落或圆心）
 		const FBambooMeshSection& CutSection = Half[FBambooGeometry::SectionCut];
 		float MinRadius = TNumericLimits<float>::Max();
 		float MaxRadius = TNumericLimits<float>::Lowest();
 		bool bInsideUnitSquare = true;
-		for (const FVector2D& UV : CutSection.UVs)
+		for (int32 I = 0; I < CutSection.Vertices.Num(); ++I)
 		{
+			// Exclude the existing end faces and the diaphragm at the next node.
+			if (!FMath::IsNearlyEqual(CutSection.Vertices[I].Z, Plane.Point.Z, 0.001))
+			{
+				continue;
+			}
+			const FVector2D& UV = CutSection.UVs[I];
 			const float Radius = static_cast<float>(FVector2D(UV.X - 0.5, UV.Y - 0.5).Size());
 			MinRadius = FMath::Min(MinRadius, Radius);
 			MaxRadius = FMath::Max(MaxRadius, Radius);
@@ -567,6 +572,74 @@ bool FBambooCutFaceUvTest::RunTest(const FString& Parameters)
 			FMath::Abs(MinRadius - InnerUVRadius) < 0.02f);
 	}
 
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FBambooHollowCutTest,
+	"Wind.Bamboo.Geometry.ObliqueCutsKeepLumenOpen",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FBambooHollowCutTest::RunTest(const FString& Parameters)
+{
+	FBambooStalkParams Params = MakeTaperedStalkParams();
+	Params.TaperRatio = 0.23f;
+	Params.WallThickness = 0.8f;
+	TArray<FBambooMeshSection> Sections;
+	BuildFullSections(Params, Sections);
+	for (int32 Step = 0; Step < 24; ++Step)
+	{
+		const double Angle = Step * UE_PI / 12.0;
+		FBambooCutPlane Plane;
+		Plane.Point = FVector(0, 0, Step % 2 ? 42.0 : 75.0);
+		Plane.Normal = FVector(FMath::Cos(Angle), FMath::Sin(Angle), 1.0).GetSafeNormal();
+		for (bool bUpper : { false, true })
+		{
+			TArray<FBambooMeshSection> Half;
+			const double Origin = bUpper ? Plane.Point.Z : 0.0;
+			FBambooGeometry::ClipByPlane(Sections, Plane, bUpper, Origin, Half);
+			if (!TestTrue(TEXT("Valid cut"), Half.IsValidIndex(FBambooGeometry::SectionCut)))
+			{
+				return false;
+			}
+			const FBambooMeshSection& Cap = Half[FBambooGeometry::SectionCut];
+			int32 NumCapTriangles = 0;
+			bool bHitsAxis = false;
+			bool bAligned = true;
+			for (int32 I = 0; I < Cap.Triangles.Num(); I += 3)
+			{
+				FVector2D XY[3];
+				bool bOnPlane = true;
+				for (int32 J = 0; J < 3; ++J)
+				{
+					const FVector P = Cap.Vertices[Cap.Triangles[I + J]] + FVector(0, 0, Origin);
+					bOnPlane &= FMath::Abs(FVector::DotProduct(P - Plane.Point, Plane.Normal)) < 0.001;
+					XY[J] = FVector2D(P.X, P.Y);
+				}
+				if (!bOnPlane)
+				{
+					continue;
+				}
+				++NumCapTriangles;
+				bool bPositive = false;
+				bool bNegative = false;
+				for (int32 J = 0; J < 3; ++J)
+				{
+					const double Side = FVector2D::CrossProduct(XY[J], XY[(J + 1) % 3]);
+					bPositive |= Side > 1.e-7;
+					bNegative |= Side < -1.e-7;
+					const FVector2D UV = Cap.UVs[Cap.Triangles[I + J]] - FVector2D(0.5, 0.5);
+					const double R = UV.Size();
+					bAligned &= (FMath::Abs(R - 0.44) < 1.e-5 || FMath::Abs(R - 0.5) < 1.e-5)
+						&& UV.GetSafeNormal().Equals(XY[J].GetSafeNormal(), 1.e-5);
+				}
+				bHitsAxis |= !bPositive || !bNegative;
+			}
+			TestTrue(TEXT("Both cut rims are populated"), NumCapTriangles >= 2 * Params.SideCount);
+			TestFalse(TEXT("No new triangle spans the lumen"), bHitsAxis);
+			TestTrue(TEXT("Rim UVs follow both wall contours"), bAligned);
+			TestEqual(TEXT("Cut stays closed"), AnalyzeEdges(Half).OpenEdges, 0);
+		}
+	}
 	return true;
 }
 
@@ -591,11 +664,10 @@ bool FBambooSequentialCutsTest::RunTest(const FString& Parameters)
 		Plane.Point = FVector(0.0f, 0.0f, CutHeight);
 		Plane.Normal = (Step % 2 == 0) ? FVector(0.6f, 0.0f, 1.0f).GetSafeNormal() : FVector::UpVector;
 
-		const float CapDiscRadius = FMath::Max(FBambooGeometry::RadiusAtHeight(Params, Plane.AxisHeight()), 0.1f);
 		TArray<FBambooMeshSection> Stump;
 		TArray<FBambooMeshSection> Piece;
-		FBambooGeometry::ClipByPlane(Standing, Plane, false, 0.0f, CapDiscRadius, Stump);
-		FBambooGeometry::ClipByPlane(Standing, Plane, true, 0.0f, CapDiscRadius, Piece);
+		FBambooGeometry::ClipByPlane(Standing, Plane, false, 0.0f, Stump);
+		FBambooGeometry::ClipByPlane(Standing, Plane, true, 0.0f, Piece);
 
 		TestTrue(TEXT("Every cut removes a piece"), FBambooGeometry::HasGeometry(Piece));
 		TestEqual(TEXT("The remaining stump stays a closed mesh"), AnalyzeEdges(Stump).OpenEdges, 0);

@@ -16,6 +16,8 @@ const FFluid2DSolverConfigBase& UFluid2DFluidConfigComponent::GetSolverConfig() 
 	{
 	case EFluidSolverType::NavierStokes:
 		return NavierStokes;
+	case EFluidSolverType::SnowDeformation:
+		return SnowDeformation;
 	case EFluidSolverType::MaskAccumulate:
 		return MaskAccumulate;
 	default:

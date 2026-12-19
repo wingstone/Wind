@@ -122,14 +122,4 @@ void AOfflineHeightMapActor::UpdateShowFlags()
 	CaptureShowFlags.InstancedGrass = bCaptureInstancedGrass;
 }
 
-void AOfflineHeightMapActor::ApplyTagVisibility()
-{
-
-}
-
-void AOfflineHeightMapActor::RestoreTagVisibility()
-{
-
-}
-
 #undef LOCTEXT_NAMESPACE

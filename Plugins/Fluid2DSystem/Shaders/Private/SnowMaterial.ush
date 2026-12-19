@@ -1,0 +1,14 @@
+#pragma once
+
+// Absolute world position before WPO. Return (vertical offset from bare ground, depression) in cm.
+float2 Fluid2DSampleSnow(float2 WorldXY)
+{
+	float4 Transform = Scene.Fluid2DSimulation.Fluid2DSnowUVScaleOffset;
+	float2 UV = WorldXY * Transform.xy + Transform.zw;
+	float H = Scene.Fluid2DSimulation.Fluid2DSnowThickness;
+	float Edge = max(abs(UV.x - 0.5), abs(UV.y - 0.5));
+	float D = Scene.Fluid2DSimulation.Fluid2DSnowDepth.SampleLevel(
+		Scene.Fluid2DSimulation.Fluid2DFieldSampler, saturate(UV), 0).r;
+	D = min(H, D) * (1 - smoothstep(0.45, 0.5, Edge));
+	return float2(H - D, D);
+}

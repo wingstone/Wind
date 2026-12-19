@@ -3,6 +3,7 @@
 #include "BambooTypes.h"
 
 #include "ProceduralMeshComponent.h"
+#include "CompGeom/Delaunay2.h"
 
 namespace
 {
@@ -185,11 +186,7 @@ namespace
 		PushTriangleOriented(Section, V0, V2, V3, FaceNormal);
 	}
 
-	float Cross2D(const FVector2D& A, const FVector2D& B, const FVector2D& C)
-	{
-		return (B.X - A.X) * (C.Y - A.Y) - (B.Y - A.Y) * (C.X - A.X);
-	}
-
+	constexpr double InnerRimUV = 0.44;
 	/** 平面投影后的有符号面积：正数表示逆时针。 */
 	float SignedArea2D(const TArray<FVector2D>& Points, const TArray<int32>& Loop)
 	{
@@ -219,173 +216,6 @@ namespace
 		return bInside;
 	}
 
-	bool DoSegmentsCross(const FVector2D& A, const FVector2D& B, const FVector2D& C, const FVector2D& D)
-	{
-		const float Side1 = Cross2D(A, B, C);
-		const float Side2 = Cross2D(A, B, D);
-		const float Side3 = Cross2D(C, D, A);
-		const float Side4 = Cross2D(C, D, B);
-		return (Side1 > 0.0f) != (Side2 > 0.0f) && (Side3 > 0.0f) != (Side4 > 0.0f);
-	}
-
-	void ReverseLoop(TArray<int32>& Loop)
-	{
-		for (int32 Index = 0, Last = Loop.Num() - 1; Index < Last; ++Index, --Last)
-		{
-			Swap(Loop[Index], Loop[Last]);
-		}
-	}
-
-	/** 把一条（可能带桥边重复顶点的）逆时针多边形耳切成三角形；切不动时退化成扇形，保证有结果。 */
-	void TriangulatePolygon2D(const TArray<FVector2D>& Points, const TArray<int32>& Loop, TArray<int32>& OutTriangles)
-	{
-		OutTriangles.Reset();
-		TArray<int32> Remaining = Loop;
-		if (Remaining.Num() < 3)
-		{
-			return;
-		}
-
-		auto Emit = [&OutTriangles](int32 A, int32 B, int32 C)
-		{
-			OutTriangles.Add(A);
-			OutTriangles.Add(B);
-			OutTriangles.Add(C);
-		};
-
-		while (Remaining.Num() > 3)
-		{
-			bool bClippedEar = false;
-			for (int32 Index = 0; Index < Remaining.Num(); ++Index)
-			{				const int32 Previous = Remaining[(Index + Remaining.Num() - 1) % Remaining.Num()];
-				const int32 Current = Remaining[Index];
-				const int32 Next = Remaining[(Index + 1) % Remaining.Num()];
-				const FVector2D& A = Points[Previous];
-				const FVector2D& B = Points[Current];
-				const FVector2D& C = Points[Next];
-
-				// 只有凸角才可能是耳朵；Bridge 造成的重复顶点会在这里被判成退化，顺延到下一个
-				if (Cross2D(A, B, C) <= KINDA_SMALL_NUMBER)
-				{
-					continue;
-				}
-
-				bool bBlocked = false;
-				for (const int32 Other : Remaining)
-				{
-					if (Other == Previous || Other == Current || Other == Next)
-					{
-						continue;
-					}
-
-					const FVector2D& Point = Points[Other];
-					if (Cross2D(A, B, Point) > KINDA_SMALL_NUMBER
-						&& Cross2D(B, C, Point) > KINDA_SMALL_NUMBER
-						&& Cross2D(C, A, Point) > KINDA_SMALL_NUMBER)
-					{
-						bBlocked = true;
-						break;
-					}
-				}
-				if (bBlocked)
-				{
-					continue;
-				}
-
-				Emit(Previous, Current, Next);
-				Remaining.RemoveAt(Index);
-				bClippedEar = true;
-				break;
-			}
-
-			if (!bClippedEar)
-			{
-				break;
-			}
-		}
-
-		if (Remaining.Num() == 3)
-		{
-			Emit(Remaining[0], Remaining[1], Remaining[2]);
-			return;
-		}
-
-		for (int32 Index = 1; Index + 1 < Remaining.Num(); ++Index)
-		{
-			Emit(Remaining[0], Remaining[Index], Remaining[Index + 1]);
-		}
-	}
-
-	/** 用一条桥边把一个洞环接进外环，得到一条可以耳切的单环。洞环需与外环反向。 */
-	void MergeHoleIntoLoop(const TArray<FVector2D>& Points, TArray<int32>& Loop, const TArray<int32>& Hole)
-	{
-		if (Loop.Num() < 3 || Hole.Num() < 3)
-		{
-			return;
-		}
-
-		int32 HoleStart = 0;
-		for (int32 Index = 1; Index < Hole.Num(); ++Index)
-		{
-			if (Points[Hole[Index]].X > Points[Hole[HoleStart]].X)
-			{
-				HoleStart = Index;
-			}
-		}
-		const FVector2D& HolePoint = Points[Hole[HoleStart]];
-
-		// 挑一个离洞最近的顶点当桥头，桥边不能穿过已有的边
-		int32 BestIndex = INDEX_NONE;
-		float BestDistance = TNumericLimits<float>::Max();
-		for (int32 Index = 0; Index < Loop.Num(); ++Index)
-		{
-			const float Distance = (Points[Loop[Index]] - HolePoint).SizeSquared();
-			if (Distance >= BestDistance)
-			{
-				continue;
-			}
-
-			bool bCrosses = false;
-			for (int32 Edge = 0; Edge < Loop.Num(); ++Edge)
-			{
-				const int32 NextEdge = (Edge + 1) % Loop.Num();
-				if (Edge == Index || NextEdge == Index)
-				{
-					continue;
-				}
-				if (DoSegmentsCross(HolePoint, Points[Loop[Index]], Points[Loop[Edge]], Points[Loop[NextEdge]]))
-				{
-					bCrosses = true;
-					break;
-				}
-			}
-			if (bCrosses)
-			{
-				continue;
-			}
-
-			BestDistance = Distance;
-			BestIndex = Index;
-		}
-
-		if (BestIndex == INDEX_NONE)
-		{
-			return;
-		}
-
-		TArray<int32> Merged;
-		Merged.Reserve(Loop.Num() + Hole.Num() + 2);
-		Merged.Append(Loop.GetData(), BestIndex + 1);
-		for (int32 Offset = 0; Offset <= Hole.Num(); ++Offset)
-		{
-			// 洞要从起点绕一圈再回到起点：桥边走两遍（一进一出），多边形才闭合
-			Merged.Add(Hole[(HoleStart + Offset) % Hole.Num()]);
-		}
-		Merged.Add(Loop[BestIndex]);
-		Merged.Append(Loop.GetData() + BestIndex + 1, Loop.Num() - BestIndex - 1);
-		Loop = MoveTemp(Merged);
-	}
-
 	/** 裁剪时在平面上留下的一条有向线段，首尾相接就串成封口环。 */
 	struct FBambooCapSegment
 	{
@@ -393,8 +223,8 @@ namespace
 		int32 To = INDEX_NONE;
 	};
 
-	/** 把有向线段串成闭环；接不上的（理论上不该出现）丢掉，避免封口长出乱七八糟的三角形。 */
-	void BuildCapLoops(const TArray<FBambooCapSegment>& Segments, TArray<TArray<int32>>& OutLoops)
+	/** 有向线段必须闭合。忽略断开的内环会把空腔错误地填满。 */
+	bool BuildCapLoops(const TArray<FBambooCapSegment>& Segments, TArray<TArray<int32>>& OutLoops)
 	{
 		TMap<int32, TArray<int32>> SegmentsByStart;
 		for (int32 Index = 0; Index < Segments.Num(); ++Index)
@@ -415,7 +245,6 @@ namespace
 			const int32 FirstPoint = Segments[Start].From;
 			TArray<int32> Loop;
 			int32 SegmentIndex = Start;
-			bool bClosed = false;
 			while (true)
 			{
 				bUsed[SegmentIndex] = true;
@@ -424,7 +253,6 @@ namespace
 				const int32 NextPoint = Segments[SegmentIndex].To;
 				if (NextPoint == FirstPoint)
 				{
-					bClosed = true;
 					break;
 				}
 
@@ -442,16 +270,17 @@ namespace
 				}
 				if (NextSegment == INDEX_NONE)
 				{
-					break;
+					return false;
 				}
 				SegmentIndex = NextSegment;
 			}
 
-			if (bClosed && Loop.Num() >= 3)
+			if (Loop.Num() >= 3)
 			{
 				OutLoops.Add(MoveTemp(Loop));
 			}
 		}
+		return true;
 	}
 
 	/** 隔膜半径方向上的一圈：半径、半厚，以及上下表面在此处的斜率（d半厚/d半径，法线要用）。 */
@@ -534,10 +363,10 @@ namespace
 	 * 节内隔膜：夹在节高度上的一块薄盘，中心薄、贴内壁处厚，并在内壁一侧用圆弧倒角收口。
 	 * 这里只负责把完整的薄盘生成出来，斜切面交给 ClipByPlane 去切。
 	 *
-	 * UV 走 CutFaceUV、按外壁半径归一化：隔膜因此落在贴图圆盘的 0..0.44，
+	 * 隔膜按实际内壁半径归一化，映射到贴图圆盘的 0..0.44，
 	 * 正好接上管壁断面环（0.44..0.5），两者共用同一张断面贴图。
 	 */
-	void AddDiaphragm(FBambooMeshSection& Section, int32 Sides, float EdgeRadius, float OuterRadius,
+	void AddDiaphragm(FBambooMeshSection& Section, int32 Sides, float EdgeRadius,
 		float WallThickness, float NodeHeight, float FilletRadius)
 	{
 		TArray<FBambooDiaphragmRing> Rings;
@@ -564,8 +393,8 @@ namespace
 				const float CosAngle = FMath::Cos(Angle);
 				const float SinAngle = FMath::Sin(Angle);
 				const FVector Radial(CosAngle, SinAngle, 0.0f);
-				const FVector2D UV(FBambooGeometry::CutFaceUV(
-					Ring.Radius * CosAngle, Ring.Radius * SinAngle, OuterRadius));
+				const FVector2D UV = FVector2D(0.5, 0.5) + FVector2D(CosAngle, SinAngle)
+					* (InnerRimUV * Ring.Radius / EdgeRadius);
 				const FVector Center(Ring.Radius * CosAngle, Ring.Radius * SinAngle, NodeHeight);
 
 				UpperRings[RingIndex].Add(PushVertex(Section,
@@ -694,10 +523,14 @@ void FBambooGeometry::GetPlaneHeightRange(const TArray<FBambooMeshSection>& Sect
 }
 
 void FBambooGeometry::BuildSection(const FBambooStalkParams& Params, float BottomHeight, float TopHeight,
-	TArray<FBambooMeshSection>& OutSections)
+	TArray<FBambooMeshSection>& OutSections, bool bSeparateDiaphragm)
 {
 	OutSections.Reset();
-	OutSections.SetNum(SectionCount);
+	OutSections.SetNum(bSeparateDiaphragm ? SectionDiaphragm + 1 : SectionCount);
+	if (bSeparateDiaphragm)
+	{
+		OutSections[SectionDiaphragm].Color = FLinearColor::White;
+	}
 	OutSections[SectionOuterWall].Color = Params.OuterColor;
 	OutSections[SectionInnerWall].Color = Params.InnerColor;
 	OutSections[SectionCut].Color = Params.CutColor;
@@ -816,7 +649,7 @@ void FBambooGeometry::BuildSection(const FBambooStalkParams& Params, float Botto
 			PushVertex(CutSection, FVector(CosAngle * OuterRadius, SinAngle * OuterRadius, Height), Normal, CutTangent,
 				FBambooGeometry::CutFaceUV(CosAngle * OuterRadius, SinAngle * OuterRadius, OuterRadius));
 			PushVertex(CutSection, FVector(CosAngle * InnerRadius, SinAngle * InnerRadius, Height), Normal, CutTangent,
-				FBambooGeometry::CutFaceUV(CosAngle * InnerRadius, SinAngle * InnerRadius, OuterRadius));
+				FVector2D(0.5, 0.5) + FVector2D(CosAngle, SinAngle) * InnerRimUV);
 		}
 
 		for (int32 SideIndex = 0; SideIndex < Sides; ++SideIndex)
@@ -851,14 +684,14 @@ void FBambooGeometry::BuildSection(const FBambooStalkParams& Params, float Botto
 		}
 
 		const float Radius = InnerRadiusAtHeight(Params, NodeHeight, WallThickness);
-		const float OuterRadius = RadiusAtHeight(Params, NodeHeight);
-		AddDiaphragm(CutSection, Sides, Radius, OuterRadius, WallThickness, NodeHeight,
+		AddDiaphragm(bSeparateDiaphragm ? OutSections[SectionDiaphragm] : CutSection,
+			Sides, Radius, WallThickness, NodeHeight,
 			Params.DiaphragmFilletRadius);
 	}
 }
 
 void FBambooGeometry::ClipByPlane(const TArray<FBambooMeshSection>& InSections, const FBambooCutPlane& Plane,
-	bool bKeepNormalSide, float MeshOriginHeight, float CapDiscRadius, TArray<FBambooMeshSection>& OutSections)
+	bool bKeepNormalSide, float MeshOriginHeight, TArray<FBambooMeshSection>& OutSections)
 {
 	OutSections.Reset();
 	if (!Plane.IsValid())
@@ -881,6 +714,7 @@ void FBambooGeometry::ClipByPlane(const TArray<FBambooMeshSection>& InSections, 
 		TArray<FVector> CapPoints;
 		TMap<FIntVector, TArray<int32>> CapBuckets;
 		TArray<FBambooCapSegment> CapSegments;
+		TArray<FVector2D> CapUVs;
 
 		auto FindOrAddCapPoint = [&](const FVector& Position) -> int32
 		{
@@ -913,6 +747,7 @@ void FBambooGeometry::ClipByPlane(const TArray<FBambooMeshSection>& InSections, 
 			}
 
 			const int32 NewIndex = CapPoints.Add(Position);
+			CapUVs.Add(FVector2D::ZeroVector);
 			CapBuckets.FindOrAdd(Cell).Add(NewIndex);
 			return NewIndex;
 		};
@@ -966,7 +801,19 @@ void FBambooGeometry::ClipByPlane(const TArray<FBambooMeshSection>& InSections, 
 					{
 						const FVector Position = FMath::Lerp(Source.Vertices[Corners[Corner]],
 							Source.Vertices[Corners[NextCorner]], Alpha);
-						CapIndices[CapIndexCount] = FindOrAddCapPoint(Position);
+						const int32 CapIndex = FindOrAddCapPoint(Position);
+						CapIndices[CapIndexCount] = CapIndex;
+						// Pin both walls to the texture rings, independent of taper and cut slope.
+						if (SectionIndex == SectionOuterWall || SectionIndex == SectionInnerWall)
+						{
+							const double Radius = SectionIndex == SectionOuterWall ? 0.5 : InnerRimUV;
+							CapUVs[CapIndex] = FVector2D(0.5, 0.5) + FVector2D(Position.X, Position.Y).GetSafeNormal() * Radius;
+						}
+						else if (CapUVs[CapIndex].IsZero())
+						{
+							// Previous caps and diaphragms already carry disc UVs.
+							CapUVs[CapIndex] = FMath::Lerp(Source.UVs[Corners[Corner]], Source.UVs[Corners[NextCorner]], Alpha);
+						}
 						CrossingAlphas[CapIndexCount] = Alpha;
 						CrossingFrom[CapIndexCount] = Corners[Corner];
 						CrossingTo[CapIndexCount] = Corners[NextCorner];
@@ -1049,10 +896,14 @@ void FBambooGeometry::ClipByPlane(const TArray<FBambooMeshSection>& InSections, 
 		}
 
 		// 封口：把切口上的有向线段串成闭环，投影到平面做二维三角化
-		if (CapSegments.Num() >= 3 && OutSections.Num() > SectionCut)
+		if (!CapSegments.IsEmpty() && OutSections.Num() > SectionCut)
 		{
 			TArray<TArray<int32>> Loops;
-			BuildCapLoops(CapSegments, Loops);
+			if (!BuildCapLoops(CapSegments, Loops))
+			{
+				OutSections.Reset();
+				return;
+			}
 
 			if (Loops.Num() > 0)
 			{
@@ -1100,7 +951,7 @@ void FBambooGeometry::ClipByPlane(const TArray<FBambooMeshSection>& InSections, 
 					const FVector2D& Probe = Points2D[Loops[LoopIndex][0]];
 					for (int32 Other = 0; Other < Loops.Num(); ++Other)
 					{
-						if (Other == LoopIndex || bLoopIsHole[Other])
+						if (Other == LoopIndex || bLoopIsHole[Other] || LoopAreas[Other] <= LoopAreas[LoopIndex])
 						{
 							continue;
 						}
@@ -1112,6 +963,15 @@ void FBambooGeometry::ClipByPlane(const TArray<FBambooMeshSection>& InSections, 
 						{
 							LoopParents[LoopIndex] = Other;
 						}
+					}
+				}
+
+				for (int32 I = 0; I < Loops.Num(); ++I)
+				{
+					if (bLoopIsHole[I] && LoopParents[I] == INDEX_NONE)
+					{
+						OutSections.Reset();
+						return;
 					}
 				}
 
@@ -1134,7 +994,7 @@ void FBambooGeometry::ClipByPlane(const TArray<FBambooMeshSection>& InSections, 
 				{
 					const FVector& Position = CapPoints[CapIndex];
 					PushVertex(CapSection, Position, CapNormal, CapTangent,
-						CutFaceUV(static_cast<float>(Position.X), static_cast<float>(Position.Y), CapDiscRadius));
+						CapUVs[CapIndex]);
 				}
 
 				for (int32 LoopIndex = 0; LoopIndex < Loops.Num(); ++LoopIndex)
@@ -1144,33 +1004,43 @@ void FBambooGeometry::ClipByPlane(const TArray<FBambooMeshSection>& InSections, 
 						continue;
 					}
 
-					TArray<int32> Boundary = Loops[LoopIndex];
-					if (SignedArea2D(Points2D, Boundary) < 0.0f)
+					// Constrain every rim. A triangle fan would fill the lumen.
+					using namespace UE::Geometry;
+					TArray<FVector2D> LocalPoints;
+					TArray<int32> GlobalIndices;
+					TArray<FIndex2i> Edges;
+					auto AddRing = [&](const TArray<int32>& Ring)
 					{
-						ReverseLoop(Boundary);
-					}
-
+						const int32 Start = LocalPoints.Num();
+						for (int32 I = 0; I < Ring.Num(); ++I)
+						{
+							LocalPoints.Add(Points2D[Ring[I]]);
+							GlobalIndices.Add(Ring[I]);
+							Edges.Emplace(Start + I, Start + (I + 1) % Ring.Num());
+						}
+					};
+					AddRing(Loops[LoopIndex]);
 					for (int32 HoleIndex = 0; HoleIndex < Loops.Num(); ++HoleIndex)
 					{
-						if (!bLoopIsHole[HoleIndex] || LoopParents[HoleIndex] != LoopIndex)
+						if (LoopParents[HoleIndex] == LoopIndex)
 						{
-							continue;
+							AddRing(Loops[HoleIndex]);
 						}
-
-						TArray<int32> Hole = Loops[HoleIndex];
-						if (SignedArea2D(Points2D, Hole) > 0.0f)
-						{
-							ReverseLoop(Hole);
-						}
-						MergeHoleIntoLoop(Points2D, Boundary, Hole);
 					}
 
-					TArray<int32> Triangles;
-					TriangulatePolygon2D(Points2D, Boundary, Triangles);
-					for (int32 Index = 0; Index + 2 < Triangles.Num(); Index += 3)
+					FDelaunay2 CDT;
+					TArray<FIndex3i> Triangles;
+					if (!CDT.Triangulate(LocalPoints, Edges)
+						|| !CDT.GetFilledTriangles(Triangles, Edges, FDelaunay2::EFillMode::OddWinding))
 					{
-						PushTriangleOriented(CapSection, CapBase + Triangles[Index], CapBase + Triangles[Index + 1],
-							CapBase + Triangles[Index + 2], CapNormal);
+						UE_LOG(LogTemp, Warning, TEXT("Bamboo cap has invalid boundary constraints"));
+						OutSections.Reset();
+						return;
+					}
+					for (const FIndex3i& Tri : Triangles)
+					{
+						PushTriangleOriented(CapSection, CapBase + GlobalIndices[Tri.A],
+							CapBase + GlobalIndices[Tri.B], CapBase + GlobalIndices[Tri.C], CapNormal);
 					}
 				}
 			}
@@ -1261,6 +1131,11 @@ void FBambooGeometry::ApplyToComponent(UProceduralMeshComponent* Component, cons
 	if (!Component)
 	{
 		return;
+	}
+
+	if (Sections.Num() <= SectionDiaphragm && Component->GetNumSections() > SectionDiaphragm)
+	{
+		Component->ClearMeshSection(SectionDiaphragm);
 	}
 
 	for (int32 SectionIndex = 0; SectionIndex < Sections.Num(); ++SectionIndex)

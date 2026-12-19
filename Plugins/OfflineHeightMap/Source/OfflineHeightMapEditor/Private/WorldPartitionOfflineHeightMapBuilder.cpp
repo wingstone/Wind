@@ -148,7 +148,7 @@ void FWorldPartitionOfflineHeightMapHelper::CalTopViewOfWorld(FMatrix& OutProjec
 	}
 }
 
-void FWorldPartitionOfflineHeightMapHelper::CaptureSceneToTexture(UWorld* InWorld, uint32 InTargetSizeX, uint32 InTargetSizeY, UTexture2D*& InOuterForTexture, const FBox& InBounds, ESceneCaptureSource InCaptureSource, uint32 InNumWarmupFrames, bool InCustomProjectionMatrix, const FEngineShowFlags& InShowFlags)
+void FWorldPartitionOfflineHeightMapHelper::CaptureSceneToTexture(UWorld* InWorld, uint32 InTargetSizeX, uint32 InTargetSizeY, UTexture2D*& InOuterForTexture, const FBox& InBounds, ESceneCaptureSource InCaptureSource, uint32 InNumWarmupFrames, bool InCustomProjectionMatrix, const FEngineShowFlags& InShowFlags, const TMap<FString, bool>& TagVisibility)
 {
 	if (InOuterForTexture == nullptr)
 	{
@@ -192,6 +192,26 @@ void FWorldPartitionOfflineHeightMapHelper::CaptureSceneToTexture(UWorld* InWorl
 
 	// Apply ShowFlags from actor configuration
 	CaptureComponent->ShowFlags = InShowFlags;
+
+	// World Partition can load different actors for each capture.
+	TSet<FName> HiddenTags;
+	for (const auto& Entry : TagVisibility)
+	{
+		if (!Entry.Value && !Entry.Key.IsEmpty())
+		{
+			HiddenTags.Add(FName(*Entry.Key));
+		}
+	}
+	if (!HiddenTags.IsEmpty())
+	{
+		for (TActorIterator<AActor> It(InWorld); It; ++It)
+		{
+			if (It->Tags.ContainsByPredicate([&HiddenTags](FName Tag) { return HiddenTags.Contains(Tag); }))
+			{
+				CaptureComponent->HiddenActors.Add(*It);
+			}
+		}
+	}
 
 	// Disable vignetting, otherwise we'll see it as a pattern between each captured tiles
 	CaptureComponent->PostProcessSettings.bOverride_VignetteIntensity = true;
@@ -606,11 +626,10 @@ void FWorldPartitionOfflineHeightMapHelper::ConvertAndSaveTilesAsR16(AOfflineHei
 		}
 	}
 
-	// Convert ESM_GlobalOfflineHeightMap
-	if (!Actor->ESM_GlobalOfflineHeightMap.IsNull())
+	for (const auto& Global : { Actor->GlobalOfflineHeightMap, Actor->ESM_GlobalOfflineHeightMap })
 	{
-		UTexture2D* Tex = Actor->ESM_GlobalOfflineHeightMap.Get();
-		if (!Tex) Tex = Actor->ESM_GlobalOfflineHeightMap.LoadSynchronous();
+		UTexture2D* Tex = Global.LoadSynchronous();
+		if (!Tex) continue;
 		if (ConvertTextureToG16(Tex))
 		{
 			CreateHeightTextureAsset(Actor->GetWorld(), Tex, Tex->GetPackage());
@@ -655,7 +674,11 @@ void FWorldPartitionOfflineHeightMapHelper::ProcessESMForAllTiles(UWorld* World,
 	}
 
 	// Pre-allocate reusable buffers
-	const int32 ExpandedSize = TilePixels + 2 * BlurRadius;
+	// The blur samples preprocessed neighbors, which themselves need a full window.
+	const int32 WindowPixels = KernelSize * KernelSize;
+	const int32 Threshold = FMath::FloorToInt32(WindowPixels * FMath::Clamp(Actor->ESMHighValueBelowMeanRatio, 0.f, 1.f));
+	const int32 Padding = Threshold > 0 ? 2 * BlurRadius : BlurRadius;
+	const int32 ExpandedSize = TilePixels + 2 * Padding;
 	const int32 ExpandedTotalPixels = ExpandedSize * ExpandedSize;
 	TArray<float> ExpandedBuffer;
 	ExpandedBuffer.SetNumUninitialized(ExpandedTotalPixels);
@@ -711,8 +734,8 @@ void FWorldPartitionOfflineHeightMapHelper::ProcessESMForAllTiles(UWorld* World,
 			for (int32 ex = 0; ex < ExpandedSize; ++ex)
 			{
 				// Map expanded pixel to local tile coordinate
-				int32 LocalX = ex - BlurRadius;
-				int32 LocalY = ey - BlurRadius;
+				int32 LocalX = ex - Padding;
+				int32 LocalY = ey - Padding;
 
 				// Determine neighbor offset and pixel within that neighbor
 				int32 dx = 0, dy = 0;
@@ -750,7 +773,7 @@ void FWorldPartitionOfflineHeightMapHelper::ProcessESMForAllTiles(UWorld* World,
 				{
 					FIntVector NeighborId(TileId.X + dx, TileId.Y + dy, 0);
 					const TArray<float>* NeighborData = NeighborCache.Find(NeighborId);
-					if (NeighborData)
+					if (NeighborData && PixelX >= 0 && PixelX < TilePixels && PixelY >= 0 && PixelY < TilePixels)
 					{
 						Value = (*NeighborData)[PixelY * TilePixels + PixelX];
 					}
@@ -767,13 +790,48 @@ void FWorldPartitionOfflineHeightMapHelper::ProcessESMForAllTiles(UWorld* World,
 			}
 		}
 
+		if (Threshold > 0)
+		{
+			// Read only original samples. Reuse the other buffer for the blur output after swapping.
+			for (int32 Y = BlurRadius; Y < ExpandedSize - BlurRadius; ++Y)
+			{
+				for (int32 X = BlurRadius; X < ExpandedSize - BlurRadius; ++X)
+				{
+					const int32 Center = Y * ExpandedSize + X;
+					double Sum = 0;
+					float Maximum = ExpandedBuffer[Center];
+					for (int32 Dy = -BlurRadius; Dy <= BlurRadius; ++Dy)
+					{
+						const float* Row = ExpandedBuffer.GetData() + Center + Dy * ExpandedSize - BlurRadius;
+						for (int32 K = 0; K < KernelSize; ++K)
+						{
+							Sum += Row[K];
+							Maximum = FMath::Max(Maximum, Row[K]);
+						}
+					}
+					const double Mean = Sum / WindowPixels;
+					int32 Below = 0;
+					for (int32 Dy = -BlurRadius; Dy <= BlurRadius && Below <= Threshold; ++Dy)
+					{
+						const float* Row = ExpandedBuffer.GetData() + Center + Dy * ExpandedSize - BlurRadius;
+						for (int32 K = 0; K < KernelSize; ++K)
+						{
+							Below += Row[K] < Mean;
+						}
+					}
+					TempBuffer[Center] = Below <= Threshold ? Maximum : ExpandedBuffer[Center];
+				}
+			}
+			Swap(ExpandedBuffer, TempBuffer);
+		}
+
 		// Log-space ESM 2D Gaussian blur (Bungie 2009).
 		// Compute ln(E[exp(c*d)]) so that summing exp(c*d) directly does not overflow.
 		// Formula: result = cd0 + ln(sum(wi*wj * exp(c*dij - cd0))).
 		// The final ESM value is (result / c) / ESMExp, clamped to the 0-1 range.
-		for (int32 Y = BlurRadius; Y < ExpandedSize - BlurRadius; ++Y)
+		for (int32 Y = Padding; Y < ExpandedSize - Padding; ++Y)
 		{
-			for (int32 X = BlurRadius; X < ExpandedSize - BlurRadius; ++X)
+			for (int32 X = Padding; X < ExpandedSize - Padding; ++X)
 			{
 				float cd0 = ESMExp * ExpandedBuffer[Y * ExpandedSize + X];
 				float Sum = 0.f;
@@ -791,11 +849,7 @@ void FWorldPartitionOfflineHeightMapHelper::ProcessESMForAllTiles(UWorld* World,
 			}
 		}
 
-		// Copy results back to ExpandedBuffer for center crop
-		for (int32 Y = BlurRadius; Y < ExpandedSize - BlurRadius; ++Y)
-		{
-			FMemory::Memcpy(&ExpandedBuffer[Y * ExpandedSize + BlurRadius], &TempBuffer[Y * ExpandedSize + BlurRadius], TilePixels * sizeof(float));
-		}
+
 
 		// Create ESM tile texture and copy center region from expanded buffer
 		
@@ -819,8 +873,8 @@ void FWorldPartitionOfflineHeightMapHelper::ProcessESMForAllTiles(UWorld* World,
 		{
 			for (int32 Row = 0; Row < TilePixels; ++Row)
 			{
-				const int32 SrcRow = Row + BlurRadius;
-				FMemory::Memcpy(&DstData[Row * TilePixels], &ExpandedBuffer[SrcRow * ExpandedSize + BlurRadius], TilePixels * sizeof(float));
+				const int32 SrcRow = Row + Padding;
+				FMemory::Memcpy(&DstData[Row * TilePixels], &TempBuffer[SrcRow * ExpandedSize + Padding], TilePixels * sizeof(float));
 			}
 			ESMTileTexture->Source.UnlockMip(0);
 		}
@@ -840,11 +894,13 @@ void FWorldPartitionOfflineHeightMapHelper::ProcessESMForAllTiles(UWorld* World,
 	UE_LOG(LogWorldPartitionOfflineHeightMapBuilder, Log, TEXT("ProcessESMForAllTiles: Completed %d ESM tiles"), ESMTextures.Num());
 }
 
-bool FWorldPartitionOfflineHeightMapHelper::SynthesizeGlobalHeightMap(UWorld* World, AOfflineHeightMapActor* Actor)
+bool FWorldPartitionOfflineHeightMapHelper::SynthesizeGlobalHeightMap(UWorld* World, AOfflineHeightMapActor* Actor, bool bESM)
 {
-	if (!Actor || Actor->ESM_SubTexture.Num() == 0)
+	if (!Actor) return false;
+	const auto& Tiles = bESM ? Actor->ESM_SubTexture : Actor->SubTexture;
+	if (Tiles.IsEmpty())
 	{
-		UE_LOG(LogWorldPartitionOfflineHeightMapBuilder, Warning, TEXT("SynthesizeGlobalHeightMap: No ESM tiles to synthesize."));
+		UE_LOG(LogWorldPartitionOfflineHeightMapBuilder, Warning, TEXT("SynthesizeGlobalHeightMap: No tiles to synthesize."));
 		return false;
 	}
 
@@ -856,7 +912,7 @@ bool FWorldPartitionOfflineHeightMapHelper::SynthesizeGlobalHeightMap(UWorld* Wo
 	int32 MaxTileX = TNumericLimits<int32>::Min();
 	int32 MinTileY = TNumericLimits<int32>::Max();
 	int32 MaxTileY = TNumericLimits<int32>::Min();
-	for (const auto& Pair : Actor->ESM_SubTexture)
+	for (const auto& Pair : Tiles)
 	{
 		MinTileX = FMath::Min(MinTileX, Pair.Key.X);
 		MaxTileX = FMath::Max(MaxTileX, Pair.Key.X);
@@ -894,7 +950,7 @@ bool FWorldPartitionOfflineHeightMapHelper::SynthesizeGlobalHeightMap(UWorld* Wo
 	// Create global texture
 	UTexture2D* GlobalTexture = nullptr;
 	UPackage* GlobalPackage = nullptr;
-	FString GlobalPackageName = FPaths::GetPath(World->GetOutermost()->GetName()) / TEXT("OfflineHeightMap") / TEXT("ESM_GlobalOfflineHeightMap");
+	FString GlobalPackageName = FPaths::GetPath(World->GetOutermost()->GetName()) / TEXT("OfflineHeightMap") / (bESM ? TEXT("ESM_GlobalOfflineHeightMap") : TEXT("GlobalOfflineHeightMap"));
 	CreateHeightTexture(World, GlobalTexture, TargetWidth, TargetHeight, GlobalPackageName, GlobalPackage);
 	if (!GlobalTexture)
 	{
@@ -910,7 +966,7 @@ bool FWorldPartitionOfflineHeightMapHelper::SynthesizeGlobalHeightMap(UWorld* Wo
 	const bool bNeedResample = (TargetWidth != FullWidth || TargetHeight != FullHeight);
 
 	// Iterate each tile and copy/resample into destination
-	for (const auto& Pair : Actor->ESM_SubTexture)
+	for (const auto& Pair : Tiles)
 	{
 		const FIntVector& TileId = Pair.Key;
 		TSoftObjectPtr<UTexture2D> SoftPtr = Pair.Value;
@@ -996,7 +1052,7 @@ bool FWorldPartitionOfflineHeightMapHelper::SynthesizeGlobalHeightMap(UWorld* Wo
 
 	// Save asset
 	CreateHeightTextureAsset(World, GlobalTexture, GlobalPackage);
-	Actor->ESM_GlobalOfflineHeightMap = GlobalTexture;
+	(bESM ? Actor->ESM_GlobalOfflineHeightMap : Actor->GlobalOfflineHeightMap) = GlobalTexture;
 
 	UE_LOG(LogWorldPartitionOfflineHeightMapBuilder, Log, TEXT("SynthesizeGlobalHeightMap: Successfully saved GlobalHeightMap (%d x %d)"), TargetWidth, TargetHeight);
 	return true;
@@ -1070,10 +1126,8 @@ bool UWorldPartitionOfflineHeightMapBuilder::PreRun(UWorld* World, FPackageSourc
 
 	OfflineHeightMapActor->SubTexture.Empty();
 	OfflineHeightMapActor->ESM_SubTexture.Empty();
+	OfflineHeightMapActor->GlobalOfflineHeightMap = nullptr;
 	OfflineHeightMapActor->ESM_GlobalOfflineHeightMap = nullptr;
-
-	// apply Tag visibility filter so tagged actors are hidden from the heightmap capture
-	OfflineHeightMapActor->ApplyTagVisibility();
 
 	bCanCapture = true;
 	UE_LOG(LogWorldPartitionOfflineHeightMapBuilder, Log, TEXT("UWorldPartitionOfflineHeightMapBuilder::PreRun success!!!!"));
@@ -1157,7 +1211,7 @@ bool UWorldPartitionOfflineHeightMapBuilder::RunInternal(UWorld* World, const FC
 
 			// Capture raw depth; normalization and ESM processing happen later in PostRun.
 			FWorldPartitionOfflineHeightMapHelper::CreateHeightTexture(World, TileTexture, PixelsPerTile, PixelsPerTile, TexturePackageName, Package);
-			FWorldPartitionOfflineHeightMapHelper::CaptureSceneToTexture(World, PixelsPerTile, PixelsPerTile, TileTexture, TileBounds, ESceneCaptureSource::SCS_SceneDepth, OfflineHeightMapActor->CaptureWarmupFrames, false, OfflineHeightMapActor->CaptureShowFlags);
+			FWorldPartitionOfflineHeightMapHelper::CaptureSceneToTexture(World, PixelsPerTile, PixelsPerTile, TileTexture, TileBounds, ESceneCaptureSource::SCS_SceneDepth, OfflineHeightMapActor->CaptureWarmupFrames, false, OfflineHeightMapActor->CaptureShowFlags, OfflineHeightMapActor->TagVisibilityMap);
 
 			// UpdateTexture kicks off async texture compilation for TileTexture; we must wait for it to finish before modifying the source data.
 			FAssetCompilingManager::Get().FinishAllCompilation();
@@ -1215,7 +1269,7 @@ bool UWorldPartitionOfflineHeightMapBuilder::RunInternal_NoWP(UWorld* World, FPa
 
 			// Capture raw depth; normalization and ESM processing happen later in PostRun.
 			FWorldPartitionOfflineHeightMapHelper::CreateHeightTexture(World, TileTexture, PixelsPerTile, PixelsPerTile, TexturePackageName, Package);
-			FWorldPartitionOfflineHeightMapHelper::CaptureSceneToTexture(World, PixelsPerTile, PixelsPerTile, TileTexture, TileBounds, ESceneCaptureSource::SCS_SceneDepth, OfflineHeightMapActor->CaptureWarmupFrames, false, OfflineHeightMapActor->CaptureShowFlags);
+			FWorldPartitionOfflineHeightMapHelper::CaptureSceneToTexture(World, PixelsPerTile, PixelsPerTile, TileTexture, TileBounds, ESceneCaptureSource::SCS_SceneDepth, OfflineHeightMapActor->CaptureWarmupFrames, false, OfflineHeightMapActor->CaptureShowFlags, OfflineHeightMapActor->TagVisibilityMap);
 
 			// UpdateTexture kicks off async texture compilation for TileTexture; we must wait for it to finish before modifying the source data.
 			FAssetCompilingManager::Get().FinishAllCompilation();
@@ -1236,12 +1290,6 @@ bool UWorldPartitionOfflineHeightMapBuilder::RunInternal_NoWP(UWorld* World, FPa
 
 bool UWorldPartitionOfflineHeightMapBuilder::PostRun(UWorld* World, FPackageSourceControlHelper& PackageHelper, const bool bInRunSuccess)
 {
-	// always restore tag visibility so the editor isn't left with hidden tags after a bake
-	if (OfflineHeightMapActor)
-	{
-		OfflineHeightMapActor->RestoreTagVisibility();
-	}
-
 	if (!bInRunSuccess)
 	{
 		return false;
@@ -1274,8 +1322,13 @@ bool UWorldPartitionOfflineHeightMapBuilder::PostRun(UWorld* World, FPackageSour
 		// Log-space ESM: apply a Gaussian blur to the normalized depth (without an exp transform).
 		FWorldPartitionOfflineHeightMapHelper::ProcessESMForAllTiles(World, OfflineHeightMapActor);
 
-		// Synthesize the global height map (must read the float-precision ESM tile data before the R16 conversion).
-		FWorldPartitionOfflineHeightMapHelper::SynthesizeGlobalHeightMap(World, OfflineHeightMapActor);
+		// Build both maps before quantization and blank tile remapping.
+		if (!FWorldPartitionOfflineHeightMapHelper::SynthesizeGlobalHeightMap(World, OfflineHeightMapActor, false)
+			|| (!OfflineHeightMapActor->ESM_SubTexture.IsEmpty()
+				&& !FWorldPartitionOfflineHeightMapHelper::SynthesizeGlobalHeightMap(World, OfflineHeightMapActor, true)))
+		{
+			return false;
+		}
 
 		OriginalSubTexture = OfflineHeightMapActor->SubTexture;
 		OriginalESM_SubTexture = OfflineHeightMapActor->ESM_SubTexture;

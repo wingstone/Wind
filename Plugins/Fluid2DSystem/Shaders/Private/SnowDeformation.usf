@@ -1,0 +1,45 @@
+#include "/Engine/Private/Common.ush"
+
+float4 GroundUV;
+float2 HeightRange;
+float2 GridOrigin;
+int2 Scroll;
+float CellSize;
+float CaptureZ;
+float FarDepth;
+float Thickness;
+float GroundTolerance;
+uint GridSize;
+uint HasCapture;
+SamplerState GroundSampler;
+Texture2D Ground;
+Texture2D MeshDepth;
+Texture2D History;
+RWTexture2D<float> Result;
+
+[numthreads(8,8,1)]
+void SnowCS(uint3 Id : SV_DispatchThreadID)
+{
+	int2 Pixel = int2(Id.xy);
+	if (any(Id.xy >= GridSize))
+		return;
+
+	// Pull history from the same world position, clearing newly exposed strips.
+	int2 Old = Pixel + Scroll;
+	float D = 0;
+	if (all(Old >= 0) && all(Old < int(GridSize)))
+		D = min(History.Load(int3(Old, 0)).r, Thickness);
+
+	float2 XY = GridOrigin + (Pixel + 0.5) * CellSize;
+	float2 UV = XY * GroundUV.xy + GroundUV.zw;
+	if (HasCapture && all(UV >= 0) && all(UV < 1))
+	{
+		// Upward capture has screen right +X and screen up +Y.
+		float Depth = MeshDepth.Load(int3(Pixel.x, int(GridSize) - 1 - Pixel.y, 0)).r;
+		float GroundZ = lerp(HeightRange.y, HeightRange.x, Ground.SampleLevel(GroundSampler, UV, 0).r);
+		float BottomZ = CaptureZ + Depth;
+		if (Depth > 0 && Depth < FarDepth - 1 && BottomZ >= GroundZ - GroundTolerance && BottomZ < GroundZ + Thickness)
+			D = max(D, min(Thickness, GroundZ + Thickness - BottomZ));
+	}
+	Result[Pixel] = D;
+}

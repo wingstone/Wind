@@ -177,6 +177,7 @@ void FFluid2DFieldSceneExtension::ResetState_RenderThread(FRHICommandListImmedia
 	check(IsInRenderingThread());
 
 	CurrentInteractions.Empty();
+	PendingSnow.Reset();
 
 	for (FFluid2DSolverLayer& Layer : SolverLayers)
 	{
@@ -934,6 +935,66 @@ void FFluid2DFieldSceneExtension::FUpdater::ExecuteMaskAccumulateSolver_RenderTh
 	}
 }
 
+class FFluid2DSnowCS : public FGlobalShader
+{
+	DECLARE_GLOBAL_SHADER(FFluid2DSnowCS);
+	SHADER_USE_PARAMETER_STRUCT(FFluid2DSnowCS, FGlobalShader);
+	BEGIN_SHADER_PARAMETER_STRUCT(FParameters, )
+		SHADER_PARAMETER(FVector4f, GroundUV)
+		SHADER_PARAMETER(FVector2f, HeightRange)
+		SHADER_PARAMETER(FVector2f, GridOrigin)
+		SHADER_PARAMETER(FIntPoint, Scroll)
+		SHADER_PARAMETER(float, CellSize)
+		SHADER_PARAMETER(float, CaptureZ)
+		SHADER_PARAMETER(float, FarDepth)
+		SHADER_PARAMETER(float, Thickness)
+		SHADER_PARAMETER(float, GroundTolerance)
+		SHADER_PARAMETER(uint32, GridSize)
+		SHADER_PARAMETER(uint32, HasCapture)
+		SHADER_PARAMETER_SAMPLER(SamplerState, GroundSampler)
+		SHADER_PARAMETER_RDG_TEXTURE(Texture2D, Ground)
+		SHADER_PARAMETER_RDG_TEXTURE(Texture2D, MeshDepth)
+		SHADER_PARAMETER_RDG_TEXTURE(Texture2D, History)
+		SHADER_PARAMETER_RDG_TEXTURE_UAV(RWTexture2D<float>, Result)
+	END_SHADER_PARAMETER_STRUCT()
+};
+
+IMPLEMENT_GLOBAL_SHADER(FFluid2DSnowCS, "/Plugin/Fluid2DSystem/Private/SnowDeformation.usf", "SnowCS", SF_Compute);
+
+static void ApplySnowFrame(FRDGBuilder& GraphBuilder, FFluid2DSolverLayer& Layer,
+	const FFluid2DSnowConfig& Config, const FFluid2DFieldSceneExtension::FSnowFrame& Frame)
+{
+	const int32 Size = FMath::Max(1, Config.GridSize);
+	const float Width = FMath::Max(1.f, Config.WorldSize);
+	const float Cell = Width / Size;
+	const FVector2f Delta = (Frame.Center - Layer.WorldGridCenter) / Cell;
+	Layer.WorldGridCenter = Frame.Center;
+	auto* Params = GraphBuilder.AllocParameters<FFluid2DSnowCS::FParameters>();
+	Params->Scroll = FIntPoint(FMath::RoundToInt(Delta.X), FMath::RoundToInt(Delta.Y));
+	Params->GridOrigin = Frame.Center - FVector2f(Width * .5f);
+	Params->CellSize = Cell;
+	Params->GridSize = Size;
+	Params->GroundUV = Frame.GroundUV;
+	Params->HeightRange = Frame.HeightRange;
+	Params->CaptureZ = Frame.CaptureZ;
+	Params->FarDepth = Frame.FarDepth;
+	Params->Thickness = FMath::Max(0.f, Config.Thickness);
+	Params->GroundTolerance = FMath::Max(0.f, Config.GroundTolerance);
+	Params->GroundSampler = TStaticSamplerState<SF_Bilinear, AM_Clamp, AM_Clamp>::GetRHI();
+	const bool bCapture = Frame.Ground.IsValid() && Frame.Depth.IsValid() && Frame.Depth->GetSizeX() == Size;
+	Params->HasCapture = bCapture;
+	Params->Ground = bCapture ? RegisterExternalTexture(GraphBuilder, Frame.Ground, TEXT("Snow.Ground")) : GSystemTextures.GetBlackDummy(GraphBuilder);
+	Params->MeshDepth = bCapture ? RegisterExternalTexture(GraphBuilder, Frame.Depth, TEXT("Snow.MeshDepth")) : GSystemTextures.GetBlackDummy(GraphBuilder);
+	Params->History = GraphBuilder.RegisterExternalTexture(Layer.GetCurrentHeightField());
+	Layer.CurrentHeightIndex ^= 1;
+	FRDGTextureRef Output = GraphBuilder.RegisterExternalTexture(Layer.GetCurrentHeightField());
+	Params->Result = GraphBuilder.CreateUAV(Output);
+	TShaderMapRef<FFluid2DSnowCS> Shader(GetGlobalShaderMap(GMaxRHIFeatureLevel));
+	FComputeShaderUtils::AddPass(GraphBuilder, RDG_EVENT_NAME("Fluid2D.SnowDeformation"), Shader, Params,
+		FComputeShaderUtils::GetGroupCount(FIntPoint(Size, Size), FIntPoint(8, 8)));
+	GraphBuilder.UseExternalAccessMode(Output, ERHIAccess::SRVMask, ERHIPipeline::All);
+}
+
 void FFluid2DFieldSceneExtension::FUpdater::PreSceneUpdate(FRDGBuilder& GraphBuilder, const FScenePreUpdateChangeSet& ChangeSet)
 {
 	const FFluid2DFluidConfig& FluidConfig = SceneData->CurrentConfig;
@@ -955,6 +1016,17 @@ void FFluid2DFieldSceneExtension::FUpdater::PreSceneUpdate(FRDGBuilder& GraphBui
 		const FFluid2DSolverConfigBase& LayerConfig = FluidConfig.GetSolverConfig(SolverType);
 
 		EnsureLayerResources_RenderThread(GraphBuilder, Layer, SolverType, LayerConfig);
+
+		// Snow consumes captures once, independently of fluid steps and impulse queues.
+		if (SolverType == EFluidSolverType::SnowDeformation)
+		{
+			if (SceneData->PendingSnow.IsSet())
+			{
+				ApplySnowFrame(GraphBuilder, Layer, FluidConfig.SnowDeformation, SceneData->PendingSnow.GetValue());
+				SceneData->PendingSnow.Reset();
+			}
+			continue;
+		}
 
 		// The game thread converts elapsed real time into whole fixed steps, so a high frame rate
 		// runs zero steps here while a low frame rate runs several to catch up.
@@ -1036,6 +1108,13 @@ void FFluid2DFieldSceneExtension::FUpdater::EnsureLayerResources_RenderThread(FR
 		FRDGTextureRef Texture = GraphBuilder.RegisterExternalTexture(RenderTarget);
 		AddClearRenderTargetPass(GraphBuilder, Texture, ClearColor);
 	};
+
+	if (SolverType == EFluidSolverType::SnowDeformation)
+	{
+		EnsureRenderTarget(Layer.HeightFieldRT[0], PF_R16F, TEXT("Snow.HistoryA"));
+		EnsureRenderTarget(Layer.HeightFieldRT[1], PF_R16F, TEXT("Snow.HistoryB"));
+		return;
+	}
 
 	for (uint32 i = 0; i < 3; i++)
 	{
@@ -1119,6 +1198,10 @@ BEGIN_SHADER_PARAMETER_STRUCT(FFluid2DSimulationParameters, FLUID2DSYSTEMRUNTIME
 	SHADER_PARAMETER_RDG_TEXTURE_SRV(Texture2D, Fluid2DNavierStokesHeightMapTexture)
 	SHADER_PARAMETER_RDG_TEXTURE_SRV(Texture2D, Fluid2DNavierStokesVelocityMapTexture)
 	SHADER_PARAMETER_RDG_TEXTURE_SRV(Texture2D, Fluid2DNavierStokesNormalMapTexture)
+	SHADER_PARAMETER(FVector4f, Fluid2DSnowUVScaleOffset)
+	SHADER_PARAMETER(float, Fluid2DSnowThickness)
+	SHADER_PARAMETER_RDG_TEXTURE_SRV(Texture2D, Fluid2DSnowDepth)
+
 	SHADER_PARAMETER(FVector4f, Fluid2DMaskAccumulateUVScaleOffset)
 	SHADER_PARAMETER(FVector4f, Fluid2DMaskAccumulateMapSizeAndInv)
 	SHADER_PARAMETER_RDG_TEXTURE_SRV(Texture2D, Fluid2DMaskAccumulateHeightMapTexture)
@@ -1156,6 +1239,9 @@ namespace Fluid2DSimulation
 		OutParameters.Fluid2DNavierStokesHeightMapTexture = BlackDummy;
 		OutParameters.Fluid2DNavierStokesVelocityMapTexture = BlackDummy;
 		OutParameters.Fluid2DNavierStokesNormalMapTexture = DefaultNormal8Bit;
+		OutParameters.Fluid2DSnowUVScaleOffset = FVector4f::Zero();
+		OutParameters.Fluid2DSnowThickness = 0.f;
+		OutParameters.Fluid2DSnowDepth = BlackDummy;
 		OutParameters.Fluid2DMaskAccumulateUVScaleOffset = FVector4f::One();
 		OutParameters.Fluid2DMaskAccumulateMapSizeAndInv = FVector4f::One();
 		OutParameters.Fluid2DMaskAccumulateHeightMapTexture = BlackDummy;
@@ -1228,6 +1314,14 @@ void FFluid2DFieldSceneExtension::FRenderer::UpdateSceneUniformBuffer(FRDGBuilde
 	BindLayerOutput(EFluidSolverType::MaskAccumulate,
 		Parameters.Fluid2DMaskAccumulateUVScaleOffset, Parameters.Fluid2DMaskAccumulateMapSizeAndInv,
 		Parameters.Fluid2DMaskAccumulateHeightMapTexture, Parameters.Fluid2DMaskAccumulateVelocityMapTexture, Parameters.Fluid2DMaskAccumulateNormalMapTexture);
+
+	const auto& Snow = FluidConfig.SnowDeformation;
+	auto& SnowLayer = SceneData->SolverLayers[Fluid2DSolverType::ToIndex(EFluidSolverType::SnowDeformation)];
+	const float Scale = 1.f / FMath::Max(1.f, Snow.WorldSize);
+	const FVector2f Offset = FVector2f(.5f) - SnowLayer.WorldGridCenter * Scale;
+	Parameters.Fluid2DSnowUVScaleOffset = FVector4f(Scale, Scale, Offset.X, Offset.Y);
+	Parameters.Fluid2DSnowThickness = FluidConfig.IsSolverTypeEnabled(EFluidSolverType::SnowDeformation) ? FMath::Max(0.f, Snow.Thickness) : 0.f;
+	Parameters.Fluid2DSnowDepth = GetFieldSRV(SnowLayer.GetCurrentHeightField(), TEXT("Snow.Depth"));
 
 	// The default output mirrors the primary layer so single-fluid materials keep working.
 	BindLayerOutput(FluidConfig.GetPrimarySolverType(),

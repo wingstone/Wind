@@ -14,7 +14,7 @@ class UWindSubsystem;
 /**
  * Global directional wind component (static wind).
  * Provides a uniform wind direction with optional noise texture modulation.
- * Unlike Point/Vortex sources, directional wind does NOT participate in
+ * Unlike Omni/Vortex sources, directional wind does NOT participate in
  * fluid iteration (advection/diffusion) — it is injected as a constant
  * contribution each frame.
  *

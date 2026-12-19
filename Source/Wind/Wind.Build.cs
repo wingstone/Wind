@@ -23,6 +23,7 @@ public class Wind : ModuleRules
 		});
 
 		PrivateDependencyModuleNames.AddRange(new string[] {
+			"GeometryCore",
 			"ProceduralMeshComponent"
 		});
 

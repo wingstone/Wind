@@ -407,7 +407,7 @@ void FWindFieldSceneExtension::FUpdater::PreSceneUpdate(
 	}
 
 	// ====================================================================
-	// Pass 2: Force Injection — point/vortex wind sources
+	// Pass 2: Force Injection — local wind sources
 	// Output: WindFieldTex
 	// ====================================================================
 	{

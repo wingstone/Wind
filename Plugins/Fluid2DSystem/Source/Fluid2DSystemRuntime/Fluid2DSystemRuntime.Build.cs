@@ -27,6 +27,7 @@ public class Fluid2DSystemRuntime : ModuleRules
 			"RenderCore",
 			"Renderer",
 			"RHI",
+			"OfflineHeightMapRuntime",
 			"Projects"
 		});
 	}

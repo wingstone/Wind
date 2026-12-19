@@ -24,11 +24,15 @@ public:
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Wind Source")
 	float Strength = 200.0f;
 
+	/** Total half-height along local Z including the caps (cm). Values <= outer radius give a sphere. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Wind Source", meta = (ClampMin = "0"))
+	float HalfHeight = 0.0f;
+
 	/** Effect radius (cm) */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Wind Source", meta = (ClampMin = "1"))
 	float Radius = 500.0f;
 
-	/** Inner dead-zone radius (cm) */
+	/** Inner velocity ramp radius (cm) */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Wind Source", meta = (ClampMin = "0"))
 	float InnerRadius = 50.0f;
 

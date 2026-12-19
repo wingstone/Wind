@@ -15,14 +15,14 @@ public:
 	static const FSoftObjectPath WhiteTexturePath;
 
 	static AOfflineHeightMapActor* GetOfflineHeightMapActor(UWorld* World);
-	static void CaptureSceneToTexture(UWorld* InWorld, uint32 InMiniMapSizeX, uint32 InMiniMapSizeY, UTexture2D*& InOuterForTexture, const FBox& InBounds, ESceneCaptureSource InCaptureSource, uint32 InNumWarmupFrames, bool InCustomProjectionMatrix, const FEngineShowFlags& InShowFlags);
+	static void CaptureSceneToTexture(UWorld* InWorld, uint32 InMiniMapSizeX, uint32 InMiniMapSizeY, UTexture2D*& InOuterForTexture, const FBox& InBounds, ESceneCaptureSource InCaptureSource, uint32 InNumWarmupFrames, bool InCustomProjectionMatrix, const FEngineShowFlags& InShowFlags, const TMap<FString, bool>& TagVisibility);
 	static void CreateHeightTexture(UWorld* World, UTexture2D*& HeightMapTexture, float SizeX, float SizeY, FString PackageName, UPackage*& Package);
 	static void CreateHeightTextureAsset(UWorld* World, UTexture2D* HeightMapTexture, UPackage* Package);
 	static void NormalizeHeightMapTexture(UTexture2D* HeightMapTexture, float GlobalMin, float GlobalMax);
 	static void NormalizeAllTileTextures(AOfflineHeightMapActor* Actor);
 	static void ConvertAndSaveTilesAsR16(AOfflineHeightMapActor* Actor);
 	static void ProcessESMForAllTiles(UWorld* World, AOfflineHeightMapActor* Actor);
-	static bool SynthesizeGlobalHeightMap(UWorld* World, AOfflineHeightMapActor* Actor);
+	static bool SynthesizeGlobalHeightMap(UWorld* World, AOfflineHeightMapActor* Actor, bool bESM);
 
 	/**
 	 * Identify tiles whose pixels are all 1 after normalization and rewrite the Actor's soft

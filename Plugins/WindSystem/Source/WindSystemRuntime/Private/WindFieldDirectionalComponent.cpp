@@ -2,6 +2,7 @@
 
 #include "WindFieldDirectionalComponent.h"
 #include "WindSubsystem.h"
+#include "WindFieldDebug.h"
 #include "Engine/Texture2D.h"
 #include "TextureResource.h"
 #include "Engine/World.h"
@@ -28,13 +29,9 @@ void UWindFieldDirectionalComponent::TickComponent(float DeltaTime, ELevelTick T
 	Super::TickComponent(DeltaTime, TickType, ThisTickFunction);
 
 #if WITH_EDITOR
-	if (UWorld* World = GetWorld())
+	if (WindFieldDebug::ShouldDraw(GetWorld()))
 	{
-		// 仅在编辑器预览世界（非运行/非PIE）下绘制调试
-		if (World->WorldType == EWorldType::Editor || World->WorldType == EWorldType::EditorPreview)
-		{
-			DrawDebug();
-		}
+		DrawDebug();
 	}
 #endif
 }

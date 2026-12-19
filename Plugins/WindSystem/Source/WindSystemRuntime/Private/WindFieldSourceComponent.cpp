@@ -2,6 +2,7 @@
 
 #include "WindFieldSourceComponent.h"
 #include "WindSubsystem.h"
+#include "WindFieldDebug.h"
 #include "Engine/World.h"
 #include "GameFramework/Actor.h"
 
@@ -25,13 +26,9 @@ void UWindFieldSourceComponent::TickComponent(float DeltaTime, ELevelTick TickTy
 	Super::TickComponent(DeltaTime, TickType, ThisTickFunction);
 
 #if WITH_EDITOR
-	if (UWorld* World = GetWorld())
+	if (WindFieldDebug::ShouldDraw(GetWorld()))
 	{
-		// 仅在编辑器预览世界（非 PIE / 非运行时）绘制调试
-		if (World->WorldType == EWorldType::Editor || World->WorldType == EWorldType::EditorPreview)
-		{
-			DrawDebug();
-		}
+		DrawDebug();
 	}
 #endif
 }

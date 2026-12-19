@@ -99,13 +99,6 @@ protected:
 
 private:
 
-	/** 砍过的每一刀：平面 + 该处的外壁半径（封口的断面 UV 要用）。 */
-	struct FCutRecord
-	{
-		FBambooCutPlane Plane;
-		float CapDiscRadius = 5.0f;
-	};
-
 	/**
 	 * 按记录下来的每一刀，把整根竹子裁成现在立着的那一段（依次取每个平面的负侧）。
 	 * 之后每一刀都以这份几何为输入，所以砍过的树桩可以继续砍。
@@ -116,7 +109,7 @@ private:
 	float ComputeRemainingHeight() const;
 
 	/** 砍成功之后记账：记录这一刀、刷新剩余高度与冷却时间。 */
-	void RegisterCut(const FBambooCutPlane& Plane, float CapDiscRadius);
+	void RegisterCut(const FBambooCutPlane& Plane);
 
 	/** 砍断后剩下的高度（轴心处）；未砍时等于 Params.Height。 */
 	UPROPERTY(VisibleInstanceOnly, Category = "Bamboo", meta = (AllowPrivateAccess = "true"))
@@ -126,7 +119,7 @@ private:
 	bool bCut = false;
 
 	/** 已经砍过的每一刀，按砍的先后顺序。 */
-	TArray<FCutRecord> Cuts;
+	TArray<FBambooCutPlane> Cuts;
 
 	/** 上一刀的时间（世界时间秒），配合 CutCooldown 用；初始值让第一刀永远可以砍。 */
 	float LastCutTime = -1000.0f;

@@ -50,12 +50,14 @@ void UFluid2DSubsystem::Initialize(FSubsystemCollectionBase& Collection)
 
 void UFluid2DSubsystem::Deinitialize()
 {
+	ReleaseSnowCapture();
 	Super::Deinitialize();
 }
 
 void UFluid2DSubsystem::Tick(float DeltaTime)
 {
 	Super::Tick(DeltaTime);
+	UpdateSnowCapture();
 
 	if (!FluidConfig.HasEnabledSolverType())
 		return;
@@ -182,7 +184,7 @@ void UFluid2DSubsystem::ScrollWorldGrid()
 	for (int32 SolverIndex = 0; SolverIndex < Fluid2DSolverType::Count; ++SolverIndex)
 	{
 		const EFluidSolverType SolverType = Fluid2DSolverType::FromIndex(SolverIndex);
-		if (!FluidConfig.IsSolverTypeEnabled(SolverType))
+		if (SolverType == EFluidSolverType::SnowDeformation || !FluidConfig.IsSolverTypeEnabled(SolverType))
 		{
 			continue;
 		}
@@ -230,7 +232,7 @@ void UFluid2DSubsystem::UpdateSolverStepRequests(float DeltaTime)
 	{
 		const EFluidSolverType SolverType = Fluid2DSolverType::FromIndex(SolverIndex);
 
-		if (!FluidConfig.IsSolverTypeEnabled(SolverType))
+		if (SolverType == EFluidSolverType::SnowDeformation || !FluidConfig.IsSolverTypeEnabled(SolverType))
 		{
 			PendingSteps[SolverIndex].Reset();
 			continue;
@@ -280,6 +282,9 @@ void UFluid2DSubsystem::UpdateFluidConfig()
 			break;
 		case EFluidSolverType::NavierStokes:
 			ApplyFluidConfig.NavierStokes = ConfigComponent->NavierStokes;
+			break;
+		case EFluidSolverType::SnowDeformation:
+			ApplyFluidConfig.SnowDeformation = ConfigComponent->SnowDeformation;
 			break;
 		case EFluidSolverType::MaskAccumulate:
 			ApplyFluidConfig.MaskAccumulate = ConfigComponent->MaskAccumulate;
@@ -355,7 +360,7 @@ void UFluid2DSubsystem::UpdateGlobalFlow()
 	for (int32 SolverIndex = 0; SolverIndex < Fluid2DSolverType::Count; ++SolverIndex)
 	{
 		const EFluidSolverType SolverType = Fluid2DSolverType::FromIndex(SolverIndex);
-		if (!FluidConfig.IsSolverTypeEnabled(SolverType))
+		if (SolverType == EFluidSolverType::SnowDeformation || !FluidConfig.IsSolverTypeEnabled(SolverType))
 		{
 			continue;
 		}
