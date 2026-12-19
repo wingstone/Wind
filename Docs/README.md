@@ -1,6 +1,8 @@
 # Wind
 一款与风相关的治愈游戏
 
+[AI 工作流目录、功能与适配说明](AI/README.md)
+
 ## 打开工程时自动编译
 
 [Config/DefaultEditorPerProjectUserSettings.ini](../Config/DefaultEditorPerProjectUserSettings.ini) 里打开了引擎自带的 `bForceCompilationAtStartup`（设置面板：Editor Preferences → General → Loading & Saving → Startup → Force Compilation at Startup）。启动编辑器时会先让 UBT 跑一次 `WindEditor` 的增量编译：C++ 有改动就编完再进编辑器，没改动就是一次几秒钟的空跑。
