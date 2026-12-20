@@ -28,7 +28,7 @@ void SnowCS(uint3 Id : SV_DispatchThreadID)
 	int2 Old = Pixel + Scroll;
 	float D = 0;
 	if (all(Old >= 0) && all(Old < int(GridSize)))
-		D = min(History.Load(int3(Old, 0)).r, Thickness);
+		D = clamp(History.Load(int3(Old, 0)).r, 0, Thickness);
 
 	float2 XY = GridOrigin + (Pixel + 0.5) * CellSize;
 	float2 UV = XY * GroundUV.xy + GroundUV.zw;
@@ -42,4 +42,77 @@ void SnowCS(uint3 Id : SV_DispatchThreadID)
 			D = max(D, min(Thickness, GroundZ + Thickness - BottomZ));
 	}
 	Result[Pixel] = D;
+}
+
+float RidgeStrength;
+float RidgeRadiusUV;
+SamplerState RidgeSampler;
+Texture2D Compression;
+Texture2D BlurSource;
+uint HorizontalPass;
+
+[numthreads(8,8,1)]
+void SnowRidgeCS(uint3 Id : SV_DispatchThreadID)
+{
+	if (any(Id.xy >= GridSize))
+		return;
+
+	// Separable nine-tap Gaussian, sigma = half of the configured support radius.
+	float2 UV = (Id.xy + 0.5) / GridSize;
+	float2 StepUV = (HorizontalPass != 0 ? float2(1, 0) : float2(0, 1)) * (RidgeRadiusUV * 0.25);
+	static const float Weights[5] = { 0.20416369, 0.18017382, 0.12383154, 0.06628225, 0.02763055 };
+	float BlurredDepth = BlurSource.SampleLevel(RidgeSampler, UV, 0).r * Weights[0];
+	[unroll]
+	for (int i = 1; i <= 4; ++i)
+	{
+		float2 Delta = i * StepUV;
+		BlurredDepth += Weights[i] * (BlurSource.SampleLevel(RidgeSampler, UV + Delta, 0).r
+		                            + BlurSource.SampleLevel(RidgeSampler, UV - Delta, 0).r);
+	}
+	if (HorizontalPass != 0)
+	{
+		Result[Id.xy] = BlurredDepth;
+		return;
+	}
+	float Depth = Compression.Load(int3(Id.xy, 0)).r;
+	float FinalDepth = Depth - RidgeStrength * max(BlurredDepth - Depth, 0.0);
+	Result[Id.xy] = FinalDepth;
+}
+
+Texture2D SignedDepth;
+RWTexture2D<float4> SnowSurface;
+// 8x8 outputs plus a two-texel halo for the derivative and normal filter.
+groupshared float SnowTile[144];
+
+[numthreads(8,8,1)]
+void SnowSurfaceCS(uint3 Id : SV_DispatchThreadID, uint3 Local : SV_GroupThreadID, uint Index : SV_GroupIndex)
+{
+	int2 Origin = int2(Id.xy - Local.xy) - 2;
+	for (uint i = Index; i < 144; i += 64)
+	{
+		int2 Coord = Origin + int2(i % 12, i / 12);
+		SnowTile[i] = SignedDepth.Load(int3(clamp(Coord, 0, int(GridSize) - 1), 0)).r;
+	}
+	GroupMemoryBarrierWithGroupSync();
+	if (any(Id.xy >= GridSize))
+		return;
+
+	int Center = (Local.y + 2) * 12 + Local.x + 2;
+	float D = SnowTile[Center];
+	float3 N = 0;
+	// Height is -depth, so the horizontal normal components follow the depth gradient.
+	// Blur unit normals with the separable [1 2 1] kernel, keeping geometry crisp.
+	[unroll]
+	for (int y = -1; y <= 1; ++y)
+	{
+		[unroll]
+		for (int x = -1; x <= 1; ++x)
+		{
+			int k = Center + y * 12 + x;
+			float2 Diff = float2(SnowTile[k+1] - SnowTile[k-1], SnowTile[k+12] - SnowTile[k-12]);
+			N += normalize(float3(Diff, 2 * CellSize)) * ((2 - abs(x)) * (2 - abs(y)));
+		}
+	}
+	float Mask = smoothstep(0.0, 0.25, abs(D));
+	SnowSurface[Id.xy] = float4(normalize(N).xy * 0.5 + 0.5, Mask, 0.0);
 }

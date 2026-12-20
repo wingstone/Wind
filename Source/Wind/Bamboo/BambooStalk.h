@@ -4,6 +4,7 @@
 
 #include "CoreMinimal.h"
 #include "BambooTypes.h"
+#include "BambooBranches.h"
 #include "GameFramework/Actor.h"
 #include "BambooStalk.generated.h"
 
@@ -31,6 +32,8 @@ public:
 	ABambooStalk();
 
 	// AActor interface
+	virtual void BeginPlay() override;
+	virtual void PostRegisterAllComponents() override;
 	virtual void OnConstruction(const FTransform& Transform) override;
 
 	/** 在本地空间高度 CutHeight 处水平砍断；ImpactSpeed 是砍击速度（厘米/秒），决定断竹被甩出的力度。 */
@@ -84,6 +87,12 @@ protected:
 	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Bamboo")
 	FBambooStalkParams Params;
 
+	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Bamboo")
+	FBambooBranchParams BranchParams;
+
+	UPROPERTY(VisibleAnywhere, Category = "Bamboo")
+	TObjectPtr<UBambooBranchComponent> Branches;
+
 	/**
 	 * 开启时用本项目自带的切面几何：整根竹子建成闭合网格后用平面裁开，切口是环状（中空）、
 	 * 沿平面切开内外壁与节内隔膜，断开的两段严丝合缝。
@@ -92,6 +101,10 @@ protected:
 	 */
 	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Bamboo")
 	bool bUseCustomCutMesh = true;
+
+	/** 砍断后继续使用逐三角形树桩碰撞，适合需要探测内腔的场景；关闭时使用轻量凸包。 */
+	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Bamboo")
+	bool bDetailedStumpCollision = false;
 
 	/** 两刀之间的最短间隔（秒），防止同一次挥砍在相邻几帧里连续砍出好几段。 */
 	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Bamboo", meta = (ClampMin = "0"))

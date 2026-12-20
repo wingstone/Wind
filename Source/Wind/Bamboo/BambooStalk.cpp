@@ -3,11 +3,13 @@
 #include "BambooStalk.h"
 
 #include "BambooCutPiece.h"
+#include "Async/ParallelFor.h"
 #include "Engine/World.h"
 #include "KismetProceduralMeshLibrary.h"
 #include "Materials/MaterialInterface.h"
 #include "ProceduralMeshComponent.h"
 #include "Wind.h"
+#include "UObject/ConstructorHelpers.h"
 
 namespace
 {
@@ -28,10 +30,31 @@ ABambooStalk::ABambooStalk()
 
 	StalkMesh = CreateDefaultSubobject<UProceduralMeshComponent>(TEXT("StalkMesh"));
 	SetRootComponent(StalkMesh);
+	Branches = CreateDefaultSubobject<UBambooBranchComponent>(TEXT("Branches"));
+	static ConstructorHelpers::FObjectFinderOptional<UBambooBranchSet> DefaultSet(
+		TEXT("/Game/ArtLab/CutBamboo/DA_BambooBranchSet.DA_BambooBranchSet"));
+	BranchParams.BranchSet = DefaultSet.Get();
 	StalkMesh->SetCollisionEnabled(ECollisionEnabled::QueryAndPhysics);
 	StalkMesh->SetCollisionObjectType(ECC_WorldStatic);
 	StalkMesh->SetCollisionResponseToAllChannels(ECR_Block);
 	StalkMesh->bUseComplexAsSimpleCollision = true;
+}
+
+void ABambooStalk::BeginPlay()
+{
+	// PIE 复制关卡时不会复制非反射的枝条逻辑数组。
+	Branches->Rebuild(Params, BranchParams, Cuts);
+	Super::BeginPlay();
+}
+
+void ABambooStalk::PostRegisterAllComponents()
+{
+	Super::PostRegisterAllComponents();
+	// 已保存关卡中的实例不一定执行构造脚本，临时渲染组件需要在加载时重建。
+	if (HasAnyFlags(RF_WasLoaded) && IsValid(Branches) && IsValid(StalkMesh) && !HasActorBegunPlay())
+	{
+		Branches->Rebuild(Params, BranchParams, Cuts);
+	}
 }
 
 void ABambooStalk::OnConstruction(const FTransform& Transform)
@@ -41,6 +64,7 @@ void ABambooStalk::OnConstruction(const FTransform& Transform)
 	bCut = Cuts.Num() > 0;
 	RemainingHeight = Cuts.Num() > 0 ? ComputeRemainingHeight() : Params.Height;
 	RebuildMesh();
+	Branches->Rebuild(Params, BranchParams, Cuts);
 }
 
 bool ABambooStalk::CanBeCut() const
@@ -105,10 +129,17 @@ ABambooCutPiece* ABambooStalk::CutAlongPlane(FVector WorldPoint, FVector WorldNo
 	// 切面太竖（例如几乎平行于竹子轴）就把法线掰回接近竖直，否则分不出上下两段
 	Plane.Normal.Z = FMath::Max(Plane.Normal.Z, MinCutNormalZ);
 	Plane.Normal.Normalize();
+	if (!Branches->AllowsCut(Plane))
+	{
+		return nullptr;
+	}
 
 	// 下刀的对象是"已经砍过几刀之后还立着的那一段"，前面每一刀都已经在几何里了
 	TArray<FBambooMeshSection> StandingSections;
-	BuildStandingSections(StandingSections);
+	if (!FBambooGeometry::ReadSections(StalkMesh, StandingSections))
+	{
+		BuildStandingSections(StandingSections);
+	}
 	if (!FBambooGeometry::HasGeometry(StandingSections))
 	{
 		return nullptr;
@@ -121,6 +152,10 @@ ABambooCutPiece* ABambooStalk::CutAlongPlane(FVector WorldPoint, FVector WorldNo
 	if (MinHeight < MinStumpHeight)
 	{
 		Plane.Point.Z += MinStumpHeight - MinHeight;
+		if (!Branches->AllowsCut(Plane))
+		{
+			return nullptr;
+		}
 	}
 
 	const float AxisHeight = Plane.AxisHeight();
@@ -128,8 +163,14 @@ ABambooCutPiece* ABambooStalk::CutAlongPlane(FVector WorldPoint, FVector WorldNo
 	// 树桩留下法线负侧，倒下的那一段是正侧；两半用的是同一个平面，切口形状完全一致
 	TArray<FBambooMeshSection> StumpSections;
 	TArray<FBambooMeshSection> PieceSections;
-	FBambooGeometry::ClipByPlane(StandingSections, Plane, false, 0.0f, StumpSections);
-	FBambooGeometry::ClipByPlane(StandingSections, Plane, true, AxisHeight, PieceSections);
+	// 两侧只读同一份网格，所有组件操作均在两侧裁剪完成后回到游戏线程执行。
+	const bool bSmall = StandingSections[FBambooGeometry::SectionOuterWall].Triangles.Num() < 12000;
+	ParallelFor(2, [&](int32 Side)
+	{
+		const bool bUpper = Side == 1;
+		FBambooGeometry::ClipByPlane(StandingSections, Plane, bUpper, bUpper ? AxisHeight : 0.f,
+			bUpper ? PieceSections : StumpSections);
+	}, bSmall ? EParallelForFlags::ForceSingleThread : EParallelForFlags::None);
 
 	// 这一刀没碰到还立着的那一段（比如砍在上一刀留下的断口上方）：什么都不发生
 	if (!FBambooGeometry::HasGeometry(StumpSections) || !FBambooGeometry::HasGeometry(PieceSections))
@@ -137,8 +178,6 @@ ABambooCutPiece* ABambooStalk::CutAlongPlane(FVector WorldPoint, FVector WorldNo
 		return nullptr;
 	}
 
-	RegisterCut(Plane);
-	FBambooGeometry::ApplyToComponent(StalkMesh, StumpSections);
 
 	UWorld* World = GetWorld();
 	if (!World)
@@ -151,7 +190,7 @@ ABambooCutPiece* ABambooStalk::CutAlongPlane(FVector WorldPoint, FVector WorldNo
 	SpawnParameters.SpawnCollisionHandlingOverride = ESpawnActorCollisionHandlingMethod::AlwaysSpawn;
 
 	// 上半段沿用原竹子的变换，只是整体抬到切口高度；切口本身就是它的网格原点
-	const FTransform PieceTransform = Transform * FTransform(FVector(0.0f, 0.0f, AxisHeight));
+	const FTransform PieceTransform = FTransform(FVector(0.0f, 0.0f, AxisHeight)) * Transform;
 
 	ABambooCutPiece* Piece = World->SpawnActor<ABambooCutPiece>(
 		ABambooCutPiece::StaticClass(), PieceTransform, SpawnParameters);
@@ -178,6 +217,14 @@ ABambooCutPiece* ABambooStalk::CutAlongPlane(FVector WorldPoint, FVector WorldNo
 	FBambooCutPlane PieceLocalPlane = Plane;
 	PieceLocalPlane.Point = Plane.Point - FVector(0.0f, 0.0f, AxisHeight);
 
+	RegisterCut(Plane);
+	StalkMesh->bUseComplexAsSimpleCollision = bDetailedStumpCollision;
+	FBambooGeometry::ApplyToComponent(StalkMesh, StumpSections, bDetailedStumpCollision);
+	if (!bDetailedStumpCollision)
+	{
+		FBambooGeometry::SetSimpleCollision(StalkMesh);
+	}
+	Branches->Transfer(Plane, Piece->GetBranches());
 	Piece->InitPiece(MoveTemp(PieceSections), Impact, SectionMaterials, PieceLocalPlane);
 	return Piece;
 }
@@ -234,6 +281,7 @@ void ABambooStalk::RebuildMesh()
 
 	TArray<FBambooMeshSection> Sections;
 	BuildStandingSections(Sections);
+	StalkMesh->bUseComplexAsSimpleCollision = true;
 	FBambooGeometry::ApplyToComponent(StalkMesh, Sections);
 }
 
@@ -268,11 +316,20 @@ ABambooCutPiece* ABambooStalk::CutWithEngineSlice(FVector WorldPoint, FVector Wo
 	const float MaxCutHeight = FMath::Max(RemainingHeight - MinPieceLength, MinStumpHeight);
 	const float AxisHeight = FMath::Clamp(static_cast<float>(Plane.AxisHeight()), MinStumpHeight, MaxCutHeight);
 	Plane.Point.Z += AxisHeight - Plane.AxisHeight();
+	if (!Branches->AllowsCut(Plane))
+	{
+		return nullptr;
+	}
 	WorldPoint = Transform.TransformPosition(Plane.Point);
 
 	// SliceProceduralMesh 把法线正侧的几何留在原组件里，所以传反向法线：竹子留下下半段
 	const FVector SliceNormal = Transform.TransformVectorNoScale(-Normal).GetSafeNormal();
 
+	// 引擎切片也会逐段提交，先移除旧的三角形碰撞标记，最后统一更新。
+	for (int32 I = 0; I < StalkMesh->GetNumSections(); ++I)
+	{
+		StalkMesh->GetProcMeshSection(I)->bEnableCollision = false;
+	}
 	UProceduralMeshComponent* OtherHalf = nullptr;
 	UKismetProceduralMeshLibrary::SliceProceduralMesh(
 		StalkMesh,
@@ -282,6 +339,21 @@ ABambooCutPiece* ABambooStalk::CutWithEngineSlice(FVector WorldPoint, FVector Wo
 		OtherHalf,
 		EProcMeshSliceCapOption::CreateNewSectionForCap,
 		StalkMesh->GetMaterial(FBambooGeometry::SectionCut));
+
+	if (bDetailedStumpCollision)
+	{
+		StalkMesh->bUseComplexAsSimpleCollision = true;
+		for (int32 I = 0; I < StalkMesh->GetNumSections(); ++I)
+		{
+			FProcMeshSection* Section = StalkMesh->GetProcMeshSection(I);
+			Section->bEnableCollision = !Section->ProcIndexBuffer.IsEmpty();
+		}
+		StalkMesh->ClearCollisionConvexMeshes();
+	}
+	else
+	{
+		FBambooGeometry::SetSimpleCollision(StalkMesh);
+	}
 
 	if (!OtherHalf)
 	{
@@ -310,6 +382,7 @@ ABambooCutPiece* ABambooStalk::CutWithEngineSlice(FVector WorldPoint, FVector Wo
 	Impact.Direction = FallDirection;
 	Impact.Speed = FMath::Max(ImpactSpeed, 0.0f);
 
+	Branches->Transfer(Plane, Piece->GetBranches());
 	if (!Piece->InitPieceFromComponent(OtherHalf, Impact, Plane))
 	{
 		Piece->Destroy();

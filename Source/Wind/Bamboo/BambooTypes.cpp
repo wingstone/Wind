@@ -2,6 +2,7 @@
 
 #include "BambooTypes.h"
 
+#include "Algo/BinarySearch.h"
 #include "ProceduralMeshComponent.h"
 #include "CompGeom/Delaunay2.h"
 
@@ -52,11 +53,6 @@ namespace
 		const float Lower = FBambooGeometry::RadiusAtHeight(Params, Height - SlopeSampleStep);
 		const float Upper = FBambooGeometry::RadiusAtHeight(Params, Height + SlopeSampleStep);
 		return (Upper - Lower) / (2.0f * SlopeSampleStep);
-	}
-
-	float InnerRadiusAtHeight(const FBambooStalkParams& Params, float Height, float WallThickness)
-	{
-		return FMath::Max(MinInnerRadius, FBambooGeometry::RadiusAtHeight(Params, Height) - WallThickness);
 	}
 
 	float DiaphragmThicknessAtRadius(float RadialAlpha, float WallThickness)
@@ -309,9 +305,9 @@ namespace
 		{
 			Radii.Add(FlatEnd * static_cast<float>(Step) / static_cast<float>(FlatSteps));
 		}
-		for (int32 Step = 1; Step <= FilletSteps; ++Step)
+		for (int32 Step = 1; Fillet > KINDA_SMALL_NUMBER && Step <= FilletSteps; ++Step)
 		{
-			Radii.Add(FlatEnd + Fillet * static_cast<float>(Step) / static_cast<float>(FilletSteps));
+			Radii.Add(FlatEnd + Fillet * static_cast<float>(Step) / FilletSteps);
 		}
 
 		// 圆弧起点的抬升量：0 到 Fillet，末尾切线竖直
@@ -363,11 +359,12 @@ namespace
 	 * 节内隔膜：夹在节高度上的一块薄盘，中心薄、贴内壁处厚，并在内壁一侧用圆弧倒角收口。
 	 * 这里只负责把完整的薄盘生成出来，斜切面交给 ClipByPlane 去切。
 	 *
-	 * 隔膜按实际内壁半径归一化，映射到贴图圆盘的 0..0.44，
-	 * 正好接上管壁断面环（0.44..0.5），两者共用同一张断面贴图。
+	 * 隔膜与内壁共用同一半径，交界处的圆盘 UV 半径相同。
+	 * 管壁断面环仍使用同一张贴图的 0.44..0.5。
 	 */
 	void AddDiaphragm(FBambooMeshSection& Section, int32 Sides, float EdgeRadius,
-		float WallThickness, float NodeHeight, float FilletRadius)
+		float WallThickness, float NodeHeight, float FilletRadius,
+		const FBambooMeshSection& InnerWall, const TArray<float>& Heights)
 	{
 		TArray<FBambooDiaphragmRing> Rings;
 		BuildDiaphragmRings(EdgeRadius, WallThickness, FilletRadius, Rings);
@@ -382,10 +379,23 @@ namespace
 		UpperRings.SetNum(Rings.Num());
 		LowerRings.SetNum(Rings.Num());
 
+		// 从内壁实际网格插值上下两侧的法线，避免节环隆起处出现明暗断层。
+		auto WallNormal = [&](float Height, int32 Side)
+		{
+			const int32 High = FMath::Clamp(Algo::LowerBound(Heights, Height), 1, Heights.Num() - 1);
+			const float Alpha = FMath::Clamp((Height - Heights[High - 1]) / (Heights[High] - Heights[High - 1]), 0.f, 1.f);
+			const int32 Stride = Sides + 1;
+			return FMath::Lerp(InnerWall.Normals[(High - 1) * Stride + Side],
+				InnerWall.Normals[High * Stride + Side], Alpha).GetSafeNormal();
+		};
+
+		const float Fillet = FMath::Clamp(FilletRadius, 0.f, EdgeRadius * 0.45f);
 		for (int32 RingIndex = 0; RingIndex < Rings.Num(); ++RingIndex)
 		{
 			const FBambooDiaphragmRing& Ring = Rings[RingIndex];
 			const int32 RingSides = RingIndex == 0 ? 1 : Sides;
+			const float Blend = Fillet > KINDA_SMALL_NUMBER
+				? FMath::SmoothStep(EdgeRadius - Fillet, EdgeRadius - Fillet * 0.12f, Ring.Radius) : 0.f;
 
 			for (int32 SideIndex = 0; SideIndex < RingSides; ++SideIndex)
 			{
@@ -397,12 +407,18 @@ namespace
 					* (InnerRimUV * Ring.Radius / EdgeRadius);
 				const FVector Center(Ring.Radius * CosAngle, Ring.Radius * SinAngle, NodeHeight);
 
-				UpperRings[RingIndex].Add(PushVertex(Section,
-					Center + FVector(0.0f, 0.0f, Ring.HalfHeight),
-					(FVector::UpVector - Ring.Slope * Radial).GetSafeNormal(), FVector::XAxisVector, UV));
-				LowerRings[RingIndex].Add(PushVertex(Section,
-					Center - FVector(0.0f, 0.0f, Ring.HalfHeight),
-					(-FVector::UpVector - Ring.Slope * Radial).GetSafeNormal(), -FVector::XAxisVector, UV));
+				// 切线随法线一起弯曲，避免倒角处固定的 X 轴与法线平行。
+				auto AddSurfaceVertex = [&](double Sign)
+				{
+					const FVector Axis = Sign * FVector::UpVector;
+					const FVector Position = Center + Axis * Ring.HalfHeight;
+					const FVector Normal = FMath::Lerp((Axis - Ring.Slope * Radial).GetSafeNormal(),
+						WallNormal(Position.Z, SideIndex), Blend).GetSafeNormal();
+					const FVector Tangent = FQuat::FindBetweenNormals(Axis, Normal).RotateVector(Sign * FVector::XAxisVector);
+					return PushVertex(Section, Position, Normal, Tangent, UV);
+				};
+				UpperRings[RingIndex].Add(AddSurfaceVertex(1.0));
+				LowerRings[RingIndex].Add(AddSurfaceVertex(-1.0));
 			}
 		}
 
@@ -478,6 +494,11 @@ float FBambooGeometry::NodeCollar(const FBambooStalkParams& Params, float Height
 	return Collar;
 }
 
+float FBambooGeometry::SurfaceRadius(const FBambooStalkParams& Params, float Height, float Angle)
+{
+	return RadiusAtHeight(Params, Height) * AngularWobble(Angle, Height);
+}
+
 float FBambooGeometry::RadiusAtHeight(const FBambooStalkParams& Params, float Height)
 {
 	if (Params.Height <= KINDA_SMALL_NUMBER)
@@ -542,6 +563,7 @@ void FBambooGeometry::BuildSection(const FBambooStalkParams& Params, float Botto
 
 	const int32 Sides = FMath::Max(Params.SideCount, 3);
 	const float WallThickness = FMath::Max(Params.WallThickness, 0.0f);
+	float InnerRadius = FMath::Max(MinInnerRadius, Params.BaseRadius - WallThickness);
 
 	// 管壁的 V 以节间为单位：V = 高度 / 节间高度，于是 V 取整正好落在每个节上，
 	// 带节环细节的外壁贴图才能和几何的节环隆起对齐（贴图一个 V = 一个节间）
@@ -562,17 +584,24 @@ void FBambooGeometry::BuildSection(const FBambooStalkParams& Params, float Botto
 	FBambooMeshSection& InnerSection = OutSections[SectionInnerWall];
 	FBambooMeshSection& CutSection = OutSections[SectionCut];
 
+	// 缝两侧位置和法线完全一致，分别采样 U=0 和 U=1，防止最后一个面反向跨越整张图。
+	const int32 WallStride = Sides + 1;
+
 	// 外壁：竹青。带一点点角度抖动，避免机械感
 	for (int32 RingIndex = 0; RingIndex < RingCount; ++RingIndex)
 	{
 		const float Height = RingHeights[RingIndex];
-		for (int32 SideIndex = 0; SideIndex < Sides; ++SideIndex)
+		const float RingRadius = RadiusAtHeight(Params, Height);
+		const float Slope = RadiusSlope(Params, Height);
+		for (int32 SideIndex = 0; SideIndex <= Sides; ++SideIndex)
 		{
-			const float Angle = 2.0f * UE_PI * static_cast<float>(SideIndex) / static_cast<float>(Sides);
+			const float Angle = 2.0f * UE_PI * static_cast<float>(SideIndex % Sides) / static_cast<float>(Sides);
 			const float CosAngle = FMath::Cos(Angle);
 			const float SinAngle = FMath::Sin(Angle);
-			const float Radius = RadiusAtHeight(Params, Height) * AngularWobble(Angle, Height);
-			const float Slope = RadiusSlope(Params, Height);
+			const float Radius = RingRadius * AngularWobble(Angle, Height);
+			// 全部外壁采样完成后再生成等径内壁，保证最窄处仍有焊接余量。
+			InnerRadius = FMath::Min(InnerRadius, Radius - FMath::Min(4.f * CapWeldTolerance, Radius * 0.5f));
+
 
 			PushVertex(OuterSection,
 				FVector(CosAngle * Radius, SinAngle * Radius, Height),
@@ -586,45 +615,98 @@ void FBambooGeometry::BuildSection(const FBambooStalkParams& Params, float Botto
 	{
 		for (int32 SideIndex = 0; SideIndex < Sides; ++SideIndex)
 		{
-			const int32 NextSide = (SideIndex + 1) % Sides;
+			const int32 NextSide = SideIndex + 1;
 			PushQuad(OuterSection,
-				RingIndex * Sides + SideIndex,
-				(RingIndex + 1) * Sides + SideIndex,
-				(RingIndex + 1) * Sides + NextSide,
-				RingIndex * Sides + NextSide);
+				RingIndex * WallStride + SideIndex,
+				(RingIndex + 1) * WallStride + SideIndex,
+				(RingIndex + 1) * WallStride + NextSide,
+				RingIndex * WallStride + NextSide);
 		}
 	}
 
-	// 内壁：竹黄，法线朝内
-	for (int32 RingIndex = 0; RingIndex < RingCount; ++RingIndex)
+	// 接触处与隔膜外缘对齐，过渡带内沿高度逐渐向圆盘内部采样。
+	const float Contact = FMath::Clamp(Params.DiaphragmFilletRadius, 0.f, InnerRadius * 0.45f)
+		+ 0.5f * DiaphragmThicknessAtRadius(1.f, WallThickness);
+	const float Fade = FMath::Max(Params.DiaphragmBlendHeight, 0.1f);
+	// 内壁为直筒，可独立采样。稍微越过接触线，避免切割时和隔膜边缘焊成同一条边。
+	const float Margin = 2.f * CapWeldTolerance;
+	// 内壁没有外壁的节环隆起，不复用倒角内侧的密集轮廓采样。
+	TArray<float> InnerHeights = RingHeights;
+	InnerHeights.RemoveAll([&](float Z)
 	{
-		const float Height = RingHeights[RingIndex];
-		for (int32 SideIndex = 0; SideIndex < Sides; ++SideIndex)
+		const int32 Node = FMath::RoundToInt(Z * InvBayHeight);
+		const float Distance = FMath::Abs(Z - Node * BayHeight);
+		return Z > BottomHeight && Z < TopHeight && Node > 0 && Node < Bays
+			&& Distance > MinRingSpacing && Distance < Contact + Margin;
+	});
+	for (int32 Node = 1; Node < Bays; ++Node)
+	{
+		const float Center = Node * BayHeight;
+		if (Center <= BottomHeight || Center >= TopHeight)
 		{
-			const float Angle = 2.0f * UE_PI * static_cast<float>(SideIndex) / static_cast<float>(Sides);
+			continue;
+		}
+		for (float Sign : { -1.f, 1.f })
+		{
+			for (int32 Step = 0; Step <= 4; ++Step)
+			{
+				const float Offset = Contact + FMath::Lerp(Margin, Fade, Step * 0.25f);
+				const float Z = Center + Sign * Offset;
+				if (Offset < BayHeight * 0.5f && Z > BottomHeight && Z < TopHeight)
+				{
+					InnerHeights.Add(Z);
+				}
+			}
+		}
+	}
+	InnerHeights.Sort();
+	for (int32 I = InnerHeights.Num() - 1; I > 0; --I)
+	{
+		if (InnerHeights[I] - InnerHeights[I - 1] < MinRingSpacing)
+		{
+			InnerHeights.RemoveAt(I == InnerHeights.Num() - 1 ? I - 1 : I);
+		}
+	}
+
+	for (const float Height : InnerHeights)
+	{
+		const int32 Node = FMath::RoundToInt(Height * InvBayHeight);
+		const float NodeHeight = Node * BayHeight;
+		float Alpha = 1.f;
+		if (Node > 0 && Node < Bays && NodeHeight > BottomHeight && NodeHeight < TopHeight)
+		{
+			const float Distance = FMath::Abs(Height - NodeHeight);
+			Alpha = FMath::Clamp((Distance - Contact - Margin) / (Fade - Margin), 0.f, 1.f);
+		}
+		const double SampleRadius = InnerRimUV - 0.08 * Alpha;
+		const float Weight = 1.f - FMath::SmoothStep(0.f, 1.f, Alpha);
+
+		for (int32 SideIndex = 0; SideIndex <= Sides; ++SideIndex)
+		{
+			const float Angle = 2.0f * UE_PI * static_cast<float>(SideIndex % Sides) / static_cast<float>(Sides);
 			const float CosAngle = FMath::Cos(Angle);
 			const float SinAngle = FMath::Sin(Angle);
-			const float Radius = InnerRadiusAtHeight(Params, Height, WallThickness);
-			const float Slope = RadiusSlope(Params, Height);
 
 			PushVertex(InnerSection,
-				FVector(CosAngle * Radius, SinAngle * Radius, Height),
-				FVector(-CosAngle, -SinAngle, Slope).GetSafeNormal(),
+				FVector(CosAngle * InnerRadius, SinAngle * InnerRadius, Height),
+				FVector(-CosAngle, -SinAngle, 0.f),
 				FVector(-SinAngle, CosAngle, 0.0f),
 				FVector2D(static_cast<float>(SideIndex) / static_cast<float>(Sides), Height * InvBayHeight));
+
+			InnerSection.NodeBlend.Emplace(0.5 + SampleRadius * CosAngle, 0.5 + SampleRadius * SinAngle, Weight);
 		}
 	}
 
-	for (int32 RingIndex = 0; RingIndex + 1 < RingCount; ++RingIndex)
+	for (int32 RingIndex = 0; RingIndex + 1 < InnerHeights.Num(); ++RingIndex)
 	{
 		for (int32 SideIndex = 0; SideIndex < Sides; ++SideIndex)
 		{
-			const int32 NextSide = (SideIndex + 1) % Sides;
+			const int32 NextSide = SideIndex + 1;
 			PushQuad(InnerSection,
-				RingIndex * Sides + SideIndex,
-				RingIndex * Sides + NextSide,
-				(RingIndex + 1) * Sides + NextSide,
-				(RingIndex + 1) * Sides + SideIndex);
+				RingIndex * WallStride + SideIndex,
+				RingIndex * WallStride + NextSide,
+				(RingIndex + 1) * WallStride + NextSide,
+				(RingIndex + 1) * WallStride + SideIndex);
 		}
 	}
 
@@ -642,8 +724,7 @@ void FBambooGeometry::BuildSection(const FBambooStalkParams& Params, float Botto
 			const float CosAngle = FMath::Cos(Angle);
 			const float SinAngle = FMath::Sin(Angle);
 
-			const float OuterRadius = RadiusAtHeight(Params, Height) * AngularWobble(Angle, Height);
-			const float InnerRadius = InnerRadiusAtHeight(Params, Height, WallThickness);
+			const float OuterRadius = SurfaceRadius(Params, Height, Angle);
 
 			// 与管壁断面同一套圆盘投影：外圈正好压在贴图的 0.5 半径上
 			PushVertex(CutSection, FVector(CosAngle * OuterRadius, SinAngle * OuterRadius, Height), Normal, CutTangent,
@@ -683,10 +764,10 @@ void FBambooGeometry::BuildSection(const FBambooStalkParams& Params, float Botto
 			continue;
 		}
 
-		const float Radius = InnerRadiusAtHeight(Params, NodeHeight, WallThickness);
+		// TODO：将隔膜上下缘接入内壁网格，删除接触带内壁和隔膜立边，形成统一闭合拓扑。
 		AddDiaphragm(bSeparateDiaphragm ? OutSections[SectionDiaphragm] : CutSection,
-			Sides, Radius, WallThickness, NodeHeight,
-			Params.DiaphragmFilletRadius);
+			Sides, InnerRadius, WallThickness, NodeHeight,
+			Params.DiaphragmFilletRadius, InnerSection, InnerHeights);
 	}
 }
 
@@ -761,6 +842,8 @@ void FBambooGeometry::ClipByPlane(const TArray<FBambooMeshSection>& InSections, 
 			Target.Vertices = Source.Vertices;
 			Target.Normals = Source.Normals;
 			Target.UVs = Source.UVs;
+			Target.NodeBlend = Source.NodeBlend;
+			Target.Triangles.Reserve(Source.Triangles.Num());
 			Target.TangentX = Source.TangentX;
 
 			for (int32 TriangleIndex = 0; TriangleIndex + 2 < Source.Triangles.Num(); TriangleIndex += 3)
@@ -780,6 +863,18 @@ void FBambooGeometry::ClipByPlane(const TArray<FBambooMeshSection>& InSections, 
 					Distances[Corner] = KeepSign * FVector::DotProduct(Normal, Source.Vertices[Corners[Corner]] - Point);
 					bInside[Corner] = Distances[Corner] >= 0.0f;
 					InsideCount += bInside[Corner] ? 1 : 0;
+				}
+
+				if (InsideCount == 3)
+				{
+					Target.Triangles.Add(Corners[0]);
+					Target.Triangles.Add(Corners[1]);
+					Target.Triangles.Add(Corners[2]);
+					continue;
+				}
+				if (InsideCount == 0)
+				{
+					continue;
 				}
 
 				// 每条跨过平面的边都在封口环上留下一个点
@@ -807,7 +902,9 @@ void FBambooGeometry::ClipByPlane(const TArray<FBambooMeshSection>& InSections, 
 						if (SectionIndex == SectionOuterWall || SectionIndex == SectionInnerWall)
 						{
 							const double Radius = SectionIndex == SectionOuterWall ? 0.5 : InnerRimUV;
-							CapUVs[CapIndex] = FVector2D(0.5, 0.5) + FVector2D(Position.X, Position.Y).GetSafeNormal() * Radius;
+							// 多条边可能焊到同一点，按最终顶点位置对齐切面纹理。
+							const FVector& Welded = CapPoints[CapIndex];
+							CapUVs[CapIndex] = FVector2D(0.5, 0.5) + FVector2D(Welded.X, Welded.Y).GetSafeNormal() * Radius;
 						}
 						else if (CapUVs[CapIndex].IsZero())
 						{
@@ -819,18 +916,6 @@ void FBambooGeometry::ClipByPlane(const TArray<FBambooMeshSection>& InSections, 
 						CrossingTo[CapIndexCount] = Corners[NextCorner];
 					}
 					++CapIndexCount;
-				}
-
-				if (InsideCount == 3)
-				{
-					Target.Triangles.Add(Corners[0]);
-					Target.Triangles.Add(Corners[1]);
-					Target.Triangles.Add(Corners[2]);
-					continue;
-				}
-				if (InsideCount == 0)
-				{
-					continue;
 				}
 
 				// 一内两外 / 两内一外：把三角形沿平面切成多边形，再扇形展开（绕向自然保持不变）
@@ -858,6 +943,11 @@ void FBambooGeometry::ClipByPlane(const TArray<FBambooMeshSection>& InSections, 
 					const FVector2D UV = FMath::Lerp(Source.UVs[CrossingFrom[CrossingCursor]],
 						Source.UVs[CrossingTo[CrossingCursor]], CrossingAlphas[CrossingCursor]);
 					Polygon.Add(PushVertex(Target, CapPoints[CapIndices[CrossingCursor]], Normal2, Tangent, UV));
+					if (!Source.NodeBlend.IsEmpty())
+					{
+						Target.NodeBlend.Add(FMath::Lerp(Source.NodeBlend[CrossingFrom[CrossingCursor]],
+							Source.NodeBlend[CrossingTo[CrossingCursor]], CrossingAlphas[CrossingCursor]));
+					}
 					PolygonCapPoints.Add(CapIndices[CrossingCursor]);
 					++CrossingCursor;
 				}
@@ -1061,6 +1151,7 @@ void FBambooGeometry::ClipByPlane(const TArray<FBambooMeshSection>& InSections, 
 		TArray<FVector> Vertices;
 		TArray<FVector> Normals;
 		TArray<FVector2D> UVs;
+		TArray<FVector> NodeBlend;
 		TArray<FVector> Tangents;
 		Vertices.Reserve(Section.Vertices.Num());
 		Normals.Reserve(Section.Normals.Num());
@@ -1075,6 +1166,10 @@ void FBambooGeometry::ClipByPlane(const TArray<FBambooMeshSection>& InSections, 
 				Vertices.Add(Section.Vertices[VertexIndex]);
 				Normals.Add(Section.Normals[VertexIndex]);
 				UVs.Add(Section.UVs[VertexIndex]);
+				if (!Section.NodeBlend.IsEmpty())
+				{
+					NodeBlend.Add(Section.NodeBlend[VertexIndex]);
+				}
 				Tangents.Add(Section.TangentX[VertexIndex]);
 			}
 			VertexIndex = Remap[VertexIndex];
@@ -1083,6 +1178,7 @@ void FBambooGeometry::ClipByPlane(const TArray<FBambooMeshSection>& InSections, 
 		Section.Vertices = MoveTemp(Vertices);
 		Section.Normals = MoveTemp(Normals);
 		Section.UVs = MoveTemp(UVs);
+		Section.NodeBlend = MoveTemp(NodeBlend);
 		Section.TangentX = MoveTemp(Tangents);
 	}
 
@@ -1126,25 +1222,48 @@ float FBambooGeometry::ComputeVolume(const TArray<FBambooMeshSection>& Sections)
 	return static_cast<float>(FMath::Abs(Signed) / 6.0);
 }
 
-void FBambooGeometry::ApplyToComponent(UProceduralMeshComponent* Component, const TArray<FBambooMeshSection>& Sections)
+void FBambooGeometry::ApplyToComponent(UProceduralMeshComponent* Component, const TArray<FBambooMeshSection>& Sections, bool bTriangleCollision)
 {
 	if (!Component)
 	{
 		return;
 	}
 
-	if (Sections.Num() <= SectionDiaphragm && Component->GetNumSections() > SectionDiaphragm)
+	// 每次提交分区都会触发碰撞重建。先停用旧三角形，仅在最后一次提交时收集整根树桩。
+	for (int32 I = 0; I < Component->GetNumSections(); ++I)
 	{
-		Component->ClearMeshSection(SectionDiaphragm);
+		Component->GetProcMeshSection(I)->bEnableCollision = false;
+	}
+	int32 Last = INDEX_NONE;
+	for (int32 I = 0; I < FMath::Max(Component->GetNumSections(), Sections.Num()); ++I)
+	{
+		if (Sections.IsValidIndex(I) && !Sections[I].Vertices.IsEmpty() && !Sections[I].Triangles.IsEmpty())
+		{
+			Last = I;
+		}
+		else
+		{
+			Component->ClearMeshSection(I);
+		}
 	}
 
-	for (int32 SectionIndex = 0; SectionIndex < Sections.Num(); ++SectionIndex)
+	for (int32 SectionIndex = 0; SectionIndex <= Last; ++SectionIndex)
 	{
 		const FBambooMeshSection& Section = Sections[SectionIndex];
-		if (Section.Vertices.Num() == 0 || Section.Triangles.Num() == 0)
+		if (Section.Vertices.IsEmpty() || Section.Triangles.IsEmpty())
 		{
-			Component->ClearMeshSection(SectionIndex);
 			continue;
+		}
+		const bool bCommitCollision = bTriangleCollision && SectionIndex == Last;
+		if (bCommitCollision)
+		{
+			for (int32 I = 0; I < Last; ++I)
+			{
+				if (FProcMeshSection* Previous = Component->GetProcMeshSection(I))
+				{
+					Previous->bEnableCollision = !Previous->ProcIndexBuffer.IsEmpty();
+				}
+			}
 		}
 
 		TArray<FProcMeshTangent> Tangents;
@@ -1157,7 +1276,115 @@ void FBambooGeometry::ApplyToComponent(UProceduralMeshComponent* Component, cons
 		TArray<FLinearColor> Colors;
 		Colors.Init(Section.Color, Section.Vertices.Num());
 
+		TArray<FVector2D> NodeUVs, NodeWeights;
+		for (const FVector& Sample : Section.NodeBlend)
+		{
+			NodeUVs.Emplace(Sample.X, Sample.Y);
+			NodeWeights.Emplace(Sample.Z, 0.0);
+		}
 		Component->CreateMeshSection_LinearColor(
-			SectionIndex, Section.Vertices, Section.Triangles, Section.Normals, Section.UVs, Colors, Tangents, true);
+			SectionIndex, Section.Vertices, Section.Triangles, Section.Normals, Section.UVs, NodeUVs, NodeWeights, {}, Colors, Tangents, bCommitCollision);
 	}
+}
+
+bool FBambooGeometry::ReadSections(UProceduralMeshComponent* Component, TArray<FBambooMeshSection>& Sections)
+{
+	if (!IsValid(Component) || Component->GetNumSections() < SectionCount)
+	{
+		return false;
+	}
+	Sections.SetNum(Component->GetNumSections());
+	for (int32 I = 0; I < Sections.Num(); ++I)
+	{
+		const FProcMeshSection& Source = *Component->GetProcMeshSection(I);
+		auto& Target = Sections[I];
+		const int32 Count = Source.ProcVertexBuffer.Num();
+		Target.Vertices.Reserve(Count);
+		Target.Normals.Reserve(Count);
+		Target.TangentX.Reserve(Count);
+		Target.UVs.Reserve(Count);
+		if (I == SectionInnerWall)
+		{
+			Target.NodeBlend.Reserve(Count);
+		}
+		for (const FProcMeshVertex& V : Source.ProcVertexBuffer)
+		{
+			Target.Vertices.Add(V.Position);
+			Target.Normals.Add(V.Normal);
+			Target.TangentX.Add(V.Tangent.TangentX);
+			Target.UVs.Add(V.UV0);
+			if (I == SectionInnerWall)
+			{
+				Target.NodeBlend.Emplace(V.UV1.X, V.UV1.Y, V.UV2.X);
+			}
+		}
+		if (Count > 0)
+		{
+			Target.Color = Source.ProcVertexBuffer[0].Color.ReinterpretAsLinear();
+		}
+		Target.Triangles.Reserve(Source.ProcIndexBuffer.Num());
+		for (uint32 Index : Source.ProcIndexBuffer)
+		{
+			Target.Triangles.Add(static_cast<int32>(Index));
+		}
+	}
+	return HasGeometry(Sections);
+}
+
+void FBambooGeometry::SetSimpleCollision(UProceduralMeshComponent* Component)
+{
+	const FProcMeshSection* Outer = Component->GetProcMeshSection(SectionOuterWall);
+	if (!Outer || Outer->ProcVertexBuffer.Num() < 4)
+	{
+		return;
+	}
+
+	// 同时保留最宽处、两端及斜切面的极点。候选点都来自真实外壁，数量与竹节数无关。
+	constexpr int32 Sides = 16;
+	TArray<TArray<FVector>> Hulls;
+	auto& Hull = Hulls.AddDefaulted_GetRef();
+	Hull.Reserve(Sides * 3 + 2);
+	for (int32 I = 0; I < Sides; ++I)
+	{
+		const double Angle = UE_TWO_PI * I / Sides;
+		const double X = FMath::Cos(Angle);
+		const double Y = FMath::Sin(Angle);
+		double Best[3] = { -DBL_MAX, -DBL_MAX, -DBL_MAX };
+		FVector Support[3] = {};
+		for (const FProcMeshVertex& V : Outer->ProcVertexBuffer)
+		{
+			const FVector& P = V.Position;
+			const double R = P.X * X + P.Y * Y;
+			const double Scores[] = { R, R - 0.25 * P.Z, R + 0.25 * P.Z };
+			for (int32 J = 0; J < 3; ++J)
+			{
+				if (Scores[J] > Best[J])
+				{
+					Best[J] = Scores[J];
+					Support[J] = P;
+				}
+			}
+		}
+		for (const FVector& P : Support)
+		{
+			Hull.AddUnique(P);
+		}
+	}
+	FVector Low = Outer->ProcVertexBuffer[0].Position;
+	FVector High = Low;
+	for (const FProcMeshVertex& V : Outer->ProcVertexBuffer)
+	{
+		if (V.Position.Z < Low.Z)
+		{
+			Low = V.Position;
+		}
+		if (V.Position.Z > High.Z)
+		{
+			High = V.Position;
+		}
+	}
+	Hull.AddUnique(Low);
+	Hull.AddUnique(High);
+	Component->bUseComplexAsSimpleCollision = false;
+	Component->SetCollisionConvexMeshes(Hulls);
 }

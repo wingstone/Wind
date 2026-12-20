@@ -1,6 +1,6 @@
 #pragma once
 
-// Absolute world position before WPO. Return (vertical offset from bare ground, depression) in cm.
+// Return (height above bare ground, signed depth) in cm. Ridges have negative depth.
 float2 Fluid2DSampleSnow(float2 WorldXY)
 {
 	float4 Transform = Scene.Fluid2DSimulation.Fluid2DSnowUVScaleOffset;
@@ -11,4 +11,21 @@ float2 Fluid2DSampleSnow(float2 WorldXY)
 		Scene.Fluid2DSimulation.Fluid2DFieldSampler, saturate(UV), 0).r;
 	D = min(H, D) * (1 - smoothstep(0.45, 0.5, Edge));
 	return float2(H - D, D);
+}
+
+// Returns FinalDepth in cm: positive below the surface, negative above. Normal uses world XY and +Z up.
+float Fluid2DSampleSnowSurface(float2 WorldXY, out float DeformationMask, out float3 SnowNormalWS)
+{
+	float4 Transform = Scene.Fluid2DSimulation.Fluid2DSnowUVScaleOffset;
+	float2 UV = WorldXY * Transform.xy + Transform.zw;
+	float2 Dist = abs(UV - 0.5);
+	float Fade = 1 - smoothstep(0.45, 0.5, max(Dist.x, Dist.y));
+	float4 Surface = Scene.Fluid2DSimulation.Fluid2DSnowSurface.SampleLevel(
+		Scene.Fluid2DSimulation.Fluid2DFieldSampler, saturate(UV), 0);
+	DeformationMask = Surface.b * Fade;
+	float2 Nxy = (Surface.rg * 2 - 1) * Fade;
+	SnowNormalWS = float3(Nxy, sqrt(saturate(1 - dot(Nxy, Nxy))));
+	if (Scene.Fluid2DSimulation.Fluid2DSnowThickness <= 0)
+		SnowNormalWS = float3(0, 0, 1);
+	return Fluid2DSampleSnow(WorldXY).g;
 }

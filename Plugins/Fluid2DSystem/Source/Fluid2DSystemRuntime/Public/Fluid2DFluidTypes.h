@@ -201,6 +201,14 @@ struct FFluid2DSnowConfig : public FFluid2DSolverConfigBase
 
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Snow", meta=(ClampMin="0", Units="cm"))
 	float GroundTolerance = 5.f;
+
+	/** Scale for the positive blurred-minus-original depth difference. Zero disables both passes. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Snow", meta=(ClampMin="0", ClampMax="1"))
+	float RidgeStrength = 0.18f;
+
+	/** Outer sampling radius in world centimetres. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Snow", meta=(ClampMin="0", Units="cm"))
+	float RidgeWidth = 6.f;
 };
 
 /**

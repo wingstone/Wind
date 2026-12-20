@@ -7,6 +7,7 @@
 #include "GameFramework/Actor.h"
 #include "BambooCutPiece.generated.h"
 
+class UBambooBranchComponent;
 class UMaterialInterface;
 class UProceduralMeshComponent;
 
@@ -25,6 +26,14 @@ class ABambooCutPiece : public AActor
 public:
 
 	ABambooCutPiece();
+
+	UBambooBranchComponent& GetBranches() const { return *Branches; }
+
+private:
+	UPROPERTY(VisibleAnywhere, Category = "Bamboo")
+	TObjectPtr<UBambooBranchComponent> Branches;
+
+public:
 
 	/**
 	 * 接管切下来的整段几何（顶点已经以切口为原点，切口就是本地过原点的那张平面），
@@ -73,7 +82,4 @@ private:
 
 	/** 按冲击参数给刚体一个初速度；LocalPlane 非空时把作用点投影到切面上。 */
 	void ApplyImpulse(const FBambooCutImpact& Impact, const FBambooCutPlane* LocalPlane);
-
-	/** 网格上所有顶点（本地空间），用来生成凸包。 */
-	TArray<FVector> CollectPiecePoints();
 };

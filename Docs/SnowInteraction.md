@@ -13,7 +13,35 @@
 return Fluid2DSampleSnow(WorldXY);
 ```
 
-裸地网格将 R 乘 (0,0,1) 接入 WPO。已建好雪厚的网格使用 -G 作为相对 Z 偏移。G 还可驱动压实颜色或粗糙度。材质负责限制积雪表面和法线细节。该接口只输出偏移和压深。无原图时仍有基础厚度，无法产生新压痕。
+裸地网格将 R 乘 (0,0,1) 接入 WPO。已建好雪厚的网格使用 -G 作为相对 Z 偏移。G 为有符号压深，正值表示下陷，负值表示隆起。无原图时仍有基础厚度，无法产生新压痕。
+
+## 材质获取雪脊、形变范围与平滑法线
+
+沿用上面的 Include File Paths 和 WorldXY。Custom 节点主输出为 Float1，仅保留 DeformationMask 和 SnowNormalWS 两个 Additional Outputs。旧函数仍可单独用于顶点位移。
+
+| 输出 | 类型 | 含义 |
+|---|---|---|
+| 主输出 FinalDepth | Float1 | 包含雪脊的最终压深，单位 cm。下陷为正，隆起为负。已有雪厚的表面用 -FinalDepth 做 Z 位移 |
+| DeformationMask | Float1 | 包含压痕和雪脊，绝对形变从 0 到 0.25 cm 平滑过渡到 1 |
+| SnowNormalWS | Float3 | 世界 XY 高度场的单位法线，未形变处为 (0,0,1) |
+
+```hlsl
+return Fluid2DSampleSnowSurface(WorldXY, DeformationMask, SnowNormalWS);
+```
+
+平地使用世界空间法线。斜坡需把形变坡度叠加到未形变地表法线 BaseNormalWS 上。若材质启用 Tangent Space Normal，再用 TransformVector 将结果从 World 转到 Tangent。避免对已经包含雪痕的几何法线重复叠加。
+
+```hlsl
+float2 slope = BaseNormalWS.xy / max(BaseNormalWS.z, 0.001)
+             + SnowNormalWS.xy / max(SnowNormalWS.z, 0.001);
+return normalize(float3(slope, 1));
+```
+
+只需要高度时可直接使用 `return Fluid2DSampleSnow(WorldXY).g;`。两种接口返回相同的有符号压深。
+
+原始压深 D 独立保存。先对 D 做水平和垂直各 9 次采样的可分离高斯模糊，得到 B。最终 `FinalDepth = D - RidgeStrength * max(B - D, 0)`。RidgeWidth 为采样半径，默认 6 cm，标准差为半径的一半。RidgeStrength 默认 0.18。任一设为 0 即跳过模糊。雪脊不写回接触历史，站立不会持续堆高。由 FinalDepth 计算形变遮罩和中心差分法线，仅对法线再做 3×3 加权平滑。1024² 时双缓冲压深之外还需 2 MiB 最终深度、8 MiB 表面纹理及开启隆起时的 2 MiB 临时水平模糊纹理。
+
+参考 [SIGGRAPH 2020 的 The Technical Art of The Last of Us Part II](https://www.advances.realtimerendering.com/s2020/index.html) 中的可变形积雪与高度图主题。以上采样核、通道和参数为本项目实现。
 
 ## 交互区域如何确定
 

@@ -961,6 +961,38 @@ class FFluid2DSnowCS : public FGlobalShader
 
 IMPLEMENT_GLOBAL_SHADER(FFluid2DSnowCS, "/Plugin/Fluid2DSystem/Private/SnowDeformation.usf", "SnowCS", SF_Compute);
 
+class FFluid2DSnowRidgeCS : public FGlobalShader
+{
+	DECLARE_GLOBAL_SHADER(FFluid2DSnowRidgeCS);
+	SHADER_USE_PARAMETER_STRUCT(FFluid2DSnowRidgeCS, FGlobalShader);
+	BEGIN_SHADER_PARAMETER_STRUCT(FParameters, )
+		SHADER_PARAMETER(uint32, GridSize)
+		SHADER_PARAMETER(float, RidgeStrength)
+		SHADER_PARAMETER(uint32, HorizontalPass)
+		SHADER_PARAMETER_RDG_TEXTURE(Texture2D, BlurSource)
+		SHADER_PARAMETER(float, RidgeRadiusUV)
+		SHADER_PARAMETER_SAMPLER(SamplerState, RidgeSampler)
+		SHADER_PARAMETER_RDG_TEXTURE(Texture2D, Compression)
+		SHADER_PARAMETER_RDG_TEXTURE_UAV(RWTexture2D<float>, Result)
+	END_SHADER_PARAMETER_STRUCT()
+};
+
+IMPLEMENT_GLOBAL_SHADER(FFluid2DSnowRidgeCS, "/Plugin/Fluid2DSystem/Private/SnowDeformation.usf", "SnowRidgeCS", SF_Compute);
+
+class FFluid2DSnowSurfaceCS : public FGlobalShader
+{
+	DECLARE_GLOBAL_SHADER(FFluid2DSnowSurfaceCS);
+	SHADER_USE_PARAMETER_STRUCT(FFluid2DSnowSurfaceCS, FGlobalShader);
+	BEGIN_SHADER_PARAMETER_STRUCT(FParameters, )
+		SHADER_PARAMETER(uint32, GridSize)
+		SHADER_PARAMETER(float, CellSize)
+		SHADER_PARAMETER_RDG_TEXTURE(Texture2D, SignedDepth)
+		SHADER_PARAMETER_RDG_TEXTURE_UAV(RWTexture2D<float4>, SnowSurface)
+	END_SHADER_PARAMETER_STRUCT()
+};
+
+IMPLEMENT_GLOBAL_SHADER(FFluid2DSnowSurfaceCS, "/Plugin/Fluid2DSystem/Private/SnowDeformation.usf", "SnowSurfaceCS", SF_Compute);
+
 static void ApplySnowFrame(FRDGBuilder& GraphBuilder, FFluid2DSolverLayer& Layer,
 	const FFluid2DSnowConfig& Config, const FFluid2DFieldSceneExtension::FSnowFrame& Frame)
 {
@@ -985,13 +1017,50 @@ static void ApplySnowFrame(FRDGBuilder& GraphBuilder, FFluid2DSolverLayer& Layer
 	Params->HasCapture = bCapture;
 	Params->Ground = bCapture ? RegisterExternalTexture(GraphBuilder, Frame.Ground, TEXT("Snow.Ground")) : GSystemTextures.GetBlackDummy(GraphBuilder);
 	Params->MeshDepth = bCapture ? RegisterExternalTexture(GraphBuilder, Frame.Depth, TEXT("Snow.MeshDepth")) : GSystemTextures.GetBlackDummy(GraphBuilder);
-	Params->History = GraphBuilder.RegisterExternalTexture(Layer.GetCurrentHeightField());
-	Layer.CurrentHeightIndex ^= 1;
+	// Only raw compression is persistent. Slot zero is always the signed material output.
+	Params->History = GraphBuilder.RegisterExternalTexture(Layer.TempHeightFieldRT);
 	FRDGTextureRef Output = GraphBuilder.RegisterExternalTexture(Layer.GetCurrentHeightField());
-	Params->Result = GraphBuilder.CreateUAV(Output);
+	const bool bRidges = Config.RidgeStrength > 0.f && Config.RidgeWidth > 0.f;
+	FRDGTextureRef Compression = GraphBuilder.RegisterExternalTexture(Layer.HeightFieldRT[1]);
+	Params->Result = GraphBuilder.CreateUAV(Compression);
+	Swap(Layer.TempHeightFieldRT, Layer.HeightFieldRT[1]);
+	const FIntVector Groups = FComputeShaderUtils::GetGroupCount(FIntPoint(Size, Size), FIntPoint(8, 8));
 	TShaderMapRef<FFluid2DSnowCS> Shader(GetGlobalShaderMap(GMaxRHIFeatureLevel));
-	FComputeShaderUtils::AddPass(GraphBuilder, RDG_EVENT_NAME("Fluid2D.SnowDeformation"), Shader, Params,
-		FComputeShaderUtils::GetGroupCount(FIntPoint(Size, Size), FIntPoint(8, 8)));
+	FComputeShaderUtils::AddPass(GraphBuilder, RDG_EVENT_NAME("Fluid2D.SnowDeformation"), Shader, Params, Groups);
+	if (bRidges)
+	{
+		auto* Ridge = GraphBuilder.AllocParameters<FFluid2DSnowRidgeCS::FParameters>();
+		Ridge->GridSize = Size;
+		Ridge->RidgeStrength = FMath::Clamp(Config.RidgeStrength, 0.f, 1.f);
+		Ridge->RidgeRadiusUV = Config.RidgeWidth / Width;
+		Ridge->RidgeSampler = TStaticSamplerState<SF_Bilinear, AM_Clamp, AM_Clamp>::GetRHI();
+		Ridge->Compression = Compression;
+		FRDGTextureRef Horizontal = GraphBuilder.CreateTexture(Output->Desc, TEXT("Snow.BlurX"));
+		Ridge->HorizontalPass = 1;
+		Ridge->BlurSource = Compression;
+		Ridge->Result = GraphBuilder.CreateUAV(Horizontal);
+		TShaderMapRef<FFluid2DSnowRidgeCS> RidgeShader(GetGlobalShaderMap(GMaxRHIFeatureLevel));
+		FComputeShaderUtils::AddPass(GraphBuilder, RDG_EVENT_NAME("Fluid2D.SnowBlurX"), RidgeShader, Ridge, Groups);
+		auto* Final = GraphBuilder.AllocParameters<FFluid2DSnowRidgeCS::FParameters>();
+		*Final = *Ridge;
+		Final->HorizontalPass = 0;
+		Final->BlurSource = Horizontal;
+		Final->Result = GraphBuilder.CreateUAV(Output);
+		FComputeShaderUtils::AddPass(GraphBuilder, RDG_EVENT_NAME("Fluid2D.SnowBlurYAndRidge"), RidgeShader, Final, Groups);
+	}
+	else
+	{
+		AddCopyTexturePass(GraphBuilder, Compression, Output);
+	}
+	FRDGTextureRef Surface = GraphBuilder.RegisterExternalTexture(Layer.GetNormalField());
+	auto* SurfaceParams = GraphBuilder.AllocParameters<FFluid2DSnowSurfaceCS::FParameters>();
+	SurfaceParams->GridSize = Size;
+	SurfaceParams->CellSize = Cell;
+	SurfaceParams->SignedDepth = Output;
+	SurfaceParams->SnowSurface = GraphBuilder.CreateUAV(Surface);
+	TShaderMapRef<FFluid2DSnowSurfaceCS> SurfaceShader(GetGlobalShaderMap(GMaxRHIFeatureLevel));
+	FComputeShaderUtils::AddPass(GraphBuilder, RDG_EVENT_NAME("Fluid2D.SnowSurface"), SurfaceShader, SurfaceParams, Groups);
+	GraphBuilder.UseExternalAccessMode(Surface, ERHIAccess::SRVMask, ERHIPipeline::All);
 	GraphBuilder.UseExternalAccessMode(Output, ERHIAccess::SRVMask, ERHIPipeline::All);
 }
 
@@ -1111,8 +1180,10 @@ void FFluid2DFieldSceneExtension::FUpdater::EnsureLayerResources_RenderThread(FR
 
 	if (SolverType == EFluidSolverType::SnowDeformation)
 	{
-		EnsureRenderTarget(Layer.HeightFieldRT[0], PF_R16F, TEXT("Snow.HistoryA"));
-		EnsureRenderTarget(Layer.HeightFieldRT[1], PF_R16F, TEXT("Snow.HistoryB"));
+		EnsureRenderTarget(Layer.HeightFieldRT[0], PF_R16F, TEXT("Snow.FinalDepth"));
+		EnsureRenderTarget(Layer.HeightFieldRT[1], PF_R16F, TEXT("Snow.ContactNext"));
+		EnsureRenderTarget(Layer.TempHeightFieldRT, PF_R16F, TEXT("Snow.ContactHistory"));
+		EnsureRenderTarget(Layer.NormalFieldRT, PF_FloatRGBA, TEXT("Snow.Surface"), FLinearColor(.5f, .5f, 0.f, 0.f));
 		return;
 	}
 
@@ -1201,6 +1272,7 @@ BEGIN_SHADER_PARAMETER_STRUCT(FFluid2DSimulationParameters, FLUID2DSYSTEMRUNTIME
 	SHADER_PARAMETER(FVector4f, Fluid2DSnowUVScaleOffset)
 	SHADER_PARAMETER(float, Fluid2DSnowThickness)
 	SHADER_PARAMETER_RDG_TEXTURE_SRV(Texture2D, Fluid2DSnowDepth)
+	SHADER_PARAMETER_RDG_TEXTURE_SRV(Texture2D, Fluid2DSnowSurface)
 
 	SHADER_PARAMETER(FVector4f, Fluid2DMaskAccumulateUVScaleOffset)
 	SHADER_PARAMETER(FVector4f, Fluid2DMaskAccumulateMapSizeAndInv)
@@ -1242,6 +1314,7 @@ namespace Fluid2DSimulation
 		OutParameters.Fluid2DSnowUVScaleOffset = FVector4f::Zero();
 		OutParameters.Fluid2DSnowThickness = 0.f;
 		OutParameters.Fluid2DSnowDepth = BlackDummy;
+		OutParameters.Fluid2DSnowSurface = BlackDummy;
 		OutParameters.Fluid2DMaskAccumulateUVScaleOffset = FVector4f::One();
 		OutParameters.Fluid2DMaskAccumulateMapSizeAndInv = FVector4f::One();
 		OutParameters.Fluid2DMaskAccumulateHeightMapTexture = BlackDummy;
@@ -1322,6 +1395,7 @@ void FFluid2DFieldSceneExtension::FRenderer::UpdateSceneUniformBuffer(FRDGBuilde
 	Parameters.Fluid2DSnowUVScaleOffset = FVector4f(Scale, Scale, Offset.X, Offset.Y);
 	Parameters.Fluid2DSnowThickness = FluidConfig.IsSolverTypeEnabled(EFluidSolverType::SnowDeformation) ? FMath::Max(0.f, Snow.Thickness) : 0.f;
 	Parameters.Fluid2DSnowDepth = GetFieldSRV(SnowLayer.GetCurrentHeightField(), TEXT("Snow.Depth"));
+	Parameters.Fluid2DSnowSurface = GetFieldSRV(SnowLayer.GetNormalField(), TEXT("Snow.Surface"));
 
 	// The default output mirrors the primary layer so single-fluid materials keep working.
 	BindLayerOutput(FluidConfig.GetPrimarySolverType(),

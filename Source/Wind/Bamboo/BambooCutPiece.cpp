@@ -1,49 +1,13 @@
 // Copyright Epic Games, Inc. All Rights Reserved.
 
 #include "BambooCutPiece.h"
+#include "BambooBranches.h"
 
 #include "Materials/MaterialInterface.h"
 #include "ProceduralMeshComponent.h"
 
 namespace
 {
-	/** 沿高度把顶点云切成的段数：每段一个凸包，既贴合竹筒又不会太贵。 */
-	constexpr int32 ConvexBandCount = 8;
-
-	/** 把点云按高度分成若干段，每段交给物理引擎求凸包（凸包是动态刚体唯一支持的简单碰撞）。 */
-	TArray<TArray<FVector>> BuildConvexHulls(const TArray<FVector>& Points, int32 BandCount)
-	{
-		TArray<TArray<FVector>> Hulls;
-		if (Points.Num() < 4)
-		{
-			return Hulls;
-		}
-
-		FBox Bounds(ForceInit);
-		for (const FVector& Point : Points)
-		{
-			Bounds += Point;
-		}
-
-		const float Height = static_cast<float>(Bounds.Max.Z - Bounds.Min.Z);
-		if (Height <= KINDA_SMALL_NUMBER)
-		{
-			return Hulls;
-		}
-
-		const int32 Bands = FMath::Clamp(BandCount, 1, 32);
-		Hulls.SetNum(Bands);
-		for (const FVector& Point : Points)
-		{
-			const float Alpha = static_cast<float>(Point.Z - Bounds.Min.Z) / Height;
-			const int32 Band = FMath::Clamp(FMath::FloorToInt(Alpha * Bands), 0, Bands - 1);
-			Hulls[Band].Add(Point);
-		}
-
-		Hulls.RemoveAll([](const TArray<FVector>& Hull) { return Hull.Num() < 4; });
-		return Hulls;
-	}
-
 	/** 闭合网格的体积（立方厘米）：几何是裁剪出来的，直接按散度定理量比按理论壁厚积分更准。 */
 	float ComputeComponentVolume(UProceduralMeshComponent* Mesh)
 	{
@@ -79,6 +43,7 @@ ABambooCutPiece::ABambooCutPiece()
 
 	PieceMesh = CreateDefaultSubobject<UProceduralMeshComponent>(TEXT("PieceMesh"));
 	SetRootComponent(PieceMesh);
+	Branches = CreateDefaultSubobject<UBambooBranchComponent>(TEXT("Branches"));
 	PieceMesh->SetCollisionEnabled(ECollisionEnabled::QueryAndPhysics);
 	PieceMesh->SetCollisionObjectType(ECC_PhysicsBody);
 	PieceMesh->SetCollisionResponseToAllChannels(ECR_Block);
@@ -93,7 +58,7 @@ void ABambooCutPiece::InitPiece(TArray<FBambooMeshSection>&& Sections, const FBa
 	}
 
 	const float VolumeCubicCm = FBambooGeometry::ComputeVolume(Sections);
-	FBambooGeometry::ApplyToComponent(PieceMesh, Sections);
+	FBambooGeometry::ApplyToComponent(PieceMesh, Sections, false);
 
 	// 复用竹子本体的材质，断口与竹身才和原来一致
 	for (int32 SectionIndex = 0; SectionIndex < SectionMaterials.Num(); ++SectionIndex)
@@ -125,6 +90,8 @@ bool ABambooCutPiece::InitPieceFromComponent(UProceduralMeshComponent* SourceMes
 			continue;
 		}
 
+		// 源组件即将销毁，断竹直接使用凸包碰撞。
+		SourceMesh->GetProcMeshSection(SectionIndex)->bEnableCollision = false;
 		PieceMesh->SetProcMeshSection(SectionIndex, *Section);
 		PieceMesh->SetMaterial(SectionIndex, SourceMesh->GetMaterial(SectionIndex));
 		++CopiedSections;
@@ -148,7 +115,7 @@ void ABambooCutPiece::SetupPhysics(float VolumeCubicCm, const FBambooCutImpact& 
 	// 程序化网格默认是复杂碰撞（trimesh）：引擎不会把 ComplexAsSimple 的刚体当动态物体模拟，
 	// SetSimulatePhysics 只会打一条警告然后什么也不做。所以换成凸包简单碰撞。
 	PieceMesh->bUseComplexAsSimpleCollision = false;
-	PieceMesh->SetCollisionConvexMeshes(BuildConvexHulls(CollectPiecePoints(), ConvexBandCount));
+	FBambooGeometry::SetSimpleCollision(PieceMesh);
 
 	PieceMesh->SetSimulatePhysics(true);
 
@@ -157,32 +124,6 @@ void ABambooCutPiece::SetupPhysics(float VolumeCubicCm, const FBambooCutImpact& 
 	PieceMesh->SetMassOverrideInKg(NAME_None, MassKg, true);
 
 	ApplyImpulse(Impact, LocalPlane);
-}
-
-TArray<FVector> ABambooCutPiece::CollectPiecePoints()
-{
-	TArray<FVector> Points;
-	if (!PieceMesh)
-	{
-		return Points;
-	}
-
-	for (int32 SectionIndex = 0; SectionIndex < PieceMesh->GetNumSections(); ++SectionIndex)
-	{
-		const FProcMeshSection* Section = PieceMesh->GetProcMeshSection(SectionIndex);
-		if (!Section)
-		{
-			continue;
-		}
-
-		Points.Reserve(Points.Num() + Section->ProcVertexBuffer.Num());
-		for (const FProcMeshVertex& Vertex : Section->ProcVertexBuffer)
-		{
-			Points.Add(Vertex.Position);
-		}
-	}
-
-	return Points;
 }
 
 void ABambooCutPiece::ApplyImpulse(const FBambooCutImpact& Impact, const FBambooCutPlane* LocalPlane)

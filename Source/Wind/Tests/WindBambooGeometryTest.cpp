@@ -2,6 +2,8 @@
 
 #include "Misc/AutomationTest.h"
 #include "BambooTypes.h"
+#include "BambooBranches.h"
+#include "Engine/StaticMesh.h"
 
 #if WITH_DEV_AUTOMATION_TESTS
 
@@ -181,7 +183,7 @@ namespace
 
 	float InnerRadiusAtNode(const FBambooStalkParams& Params)
 	{
-		return FMath::Max(0.6f, FBambooGeometry::RadiusAtHeight(Params, NodeHeight(Params)) - Params.WallThickness);
+		return FMath::Max(0.6f, Params.BaseRadius - Params.WallThickness);
 	}
 
 	void BuildFullSections(const FBambooStalkParams& Params, TArray<FBambooMeshSection>& OutSections)
@@ -362,6 +364,36 @@ bool FBambooDiaphragmIsCutAlongPlaneTest::RunTest(const FString& Parameters)
 	FBambooGeometry::ClipByPlane(Sections, Plane, false, 0.0f, Stump);
 	FBambooGeometry::ClipByPlane(Sections, Plane, true, 0.0f, Piece);
 
+	// 切口沿用隔膜的圆盘投影，厚度方向不额外展开。
+	for (const auto* Half : { &Stump, &Piece })
+	{
+		const auto& Wall = (*Half)[FBambooGeometry::SectionInnerWall];
+		TestEqual(TEXT("Wall blend survives clipping"), Wall.NodeBlend.Num(), Wall.Vertices.Num());
+		const auto& Cap = (*Half)[FBambooGeometry::SectionCut];
+		int32 Checked = 0;
+		for (int32 I = 0; I < Cap.Vertices.Num(); ++I)
+		{
+			const FVector& P = Cap.Vertices[I];
+			if (FMath::Abs(FVector::DotProduct(P - Plane.Point, Plane.Normal)) > 0.001
+				|| P.Size2D() >= InnerRadius * 0.9
+				|| FMath::Abs(FVector::DotProduct(Cap.Normals[I], Plane.Normal)) < 0.9999)
+			{
+				continue;
+			}
+			// 斜切可能同时经过收窄的管壁，仅比较与隔膜表面重合的封口点。
+			for (int32 J = 0; J < Cap.Vertices.Num(); ++J)
+			{
+				if (J != I && Cap.Vertices[J].Equals(P, 1.e-5)
+					&& FMath::Abs(FVector::DotProduct(Cap.Normals[J], Plane.Normal)) < 0.9999)
+				{
+					TestTrue(TEXT("Cut inherits diaphragm disc UV"), Cap.UVs[I].Equals(Cap.UVs[J], 0.001));
+					++Checked;
+					break;
+				}
+			}
+		}
+		TestTrue(TEXT("Found diaphragm cut vertices"), Checked > 0);
+	}
 	const FBambooCapArea StumpCap = MeasureCapArea(Stump, Plane, InnerRadius);
 	const FBambooCapArea PieceCap = MeasureCapArea(Piece, Plane, InnerRadius);
 
@@ -446,7 +478,7 @@ bool FBambooDiaphragmFilletTest::RunTest(const FString& Parameters)
 	for (int32 Index = 0; Index < Cut.Vertices.Num(); ++Index)
 	{
 		const FVector& Vertex = Cut.Vertices[Index];
-		if (Vertex.Z <= Node || Vertex.X <= 0.0 || FMath::Abs(Vertex.Y) > 0.01)
+		if (Vertex.Z <= Node || Vertex.Z >= Params.Height || Vertex.X <= 0.0 || FMath::Abs(Vertex.Y) > 0.01)
 		{
 			continue;
 		}
@@ -475,6 +507,103 @@ bool FBambooDiaphragmFilletTest::RunTest(const FString& Parameters)
 	return true;
 }
 
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FBambooWallSeamTest,
+	"Wind.Bamboo.Geometry.WallSeamAndDiaphragm",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::ProductFilter)
+
+bool FBambooWallSeamTest::RunTest(const FString& Parameters)
+{
+	const FBambooStalkParams Params = MakeTaperedStalkParams();
+	TArray<FBambooMeshSection> Sections;
+	FBambooGeometry::BuildSection(Params, 0.f, Params.Height, Sections, true);
+	for (int32 Slot : { FBambooGeometry::SectionOuterWall, FBambooGeometry::SectionInnerWall })
+	{
+		const auto& Wall = Sections[Slot];
+		double MaxSpan = 0;
+		for (int32 I = 0; I < Wall.Triangles.Num(); I += 3)
+		{
+			for (int32 J = 0; J < 3; ++J)
+			{
+				MaxSpan = FMath::Max(MaxSpan, FMath::Abs(Wall.UVs[Wall.Triangles[I + J]].X
+					- Wall.UVs[Wall.Triangles[I + (J + 1) % 3]].X));
+			}
+		}
+		TestTrue(TEXT("No triangle crosses the UV seam"), FMath::IsNearlyEqual(MaxSpan, 1.0 / Params.SideCount, 1.e-6));
+	}
+
+	const auto& Disc = Sections[FBambooGeometry::SectionDiaphragm];
+	const auto& Bore = Sections[FBambooGeometry::SectionInnerWall];
+	const double BoreRadius = Bore.Vertices[0].Size2D();
+	TestTrue(TEXT("Default bore keeps nominal radius"), FMath::IsNearlyEqual(BoreRadius, double(InnerRadiusAtNode(Params)), 1.e-5));
+	for (const FVector& P : Bore.Vertices)
+	{
+		TestTrue(TEXT("Bore radius remains constant"), FMath::Abs(P.Size2D() - BoreRadius) < 1.e-5);
+	}
+	if (!TestEqual(TEXT("One blend sample per wall vertex"), Bore.NodeBlend.Num(), Bore.Vertices.Num()))
+	{
+		return false;
+	}
+	bool bHasTransition = false;
+	for (const FVector& Sample : Bore.NodeBlend)
+	{
+		const FVector2D Offset(Sample.X - 0.5, Sample.Y - 0.5);
+		if (Sample.Z > 0.01 && Sample.Z < 0.99)
+		{
+			bHasTransition = true;
+			TestTrue(TEXT("Wall UV1 varies through the blend"), Offset.Size() > 0.36 && Offset.Size() < 0.44);
+		}
+	}
+	TestTrue(TEXT("Wall contains a gradual transition"), bHasTransition);
+	TestEqual(TEXT("No diaphragm at stalk base"), Bore.NodeBlend[0].Z, 0.0);
+	double Rim = 0;
+	double MaxSkew = 0;
+	double MinAlignment = 1;
+	const auto& Inner = Sections[FBambooGeometry::SectionInnerWall];
+	for (int32 I = 0; I < Disc.UVs.Num(); ++I)
+	{
+		const FVector2D& UV = Disc.UVs[I];
+		MaxSkew = FMath::Max(MaxSkew, FMath::Abs(FVector::DotProduct(Disc.Normals[I], Disc.TangentX[I])));
+		if ((UV - FVector2D(0.5, 0.5)).Size() > 0.43999)
+		{
+			const FVector P = Disc.Vertices[I];
+			TestTrue(TEXT("Disc touches bore without penetration"), FMath::Abs(P.Size2D() - BoreRadius) < 1.e-5);
+			const int32 Side = FMath::RoundToInt(FMath::Atan2(P.Y, P.X) * Params.SideCount / (2 * UE_PI));
+			const int32 Stride = Params.SideCount + 1;
+			int32 High = (Side + Params.SideCount) % Params.SideCount + Stride;
+			while (High < Inner.Vertices.Num() && Inner.Vertices[High].Z < P.Z)
+			{
+				High += Stride;
+			}
+			if (!Inner.Vertices.IsValidIndex(High))
+			{
+				AddError(TEXT("Missing wall ring"));
+				return false;
+			}
+			const int32 Low = High - Stride;
+			const double T = (P.Z - Inner.Vertices[Low].Z) / (Inner.Vertices[High].Z - Inner.Vertices[Low].Z);
+			const FVector Blend = FMath::Lerp(Inner.NodeBlend[Low], Inner.NodeBlend[High], T);
+			TestTrue(TEXT("Wall UV1 matches disc UV0 at contact"), FVector2D(Blend.X, Blend.Y).Equals(UV, 1.e-6));
+			TestTrue(TEXT("Contact samples only the diaphragm"), FMath::IsNearlyEqual(Blend.Z, 1.0, 1.e-6));
+			const FVector Expected = FMath::Lerp(Inner.Normals[Low], Inner.Normals[High], T).GetSafeNormal();
+			MinAlignment = FMath::Min(MinAlignment, FVector::DotProduct(Expected, Disc.Normals[I]));
+		}
+		Rim = FMath::Max(Rim, (UV - FVector2D(0.5, 0.5)).Size());
+	}
+	TestTrue(TEXT("Tangents follow the fillet"), MaxSkew < 1.e-5);
+	TestTrue(TEXT("Both rims match the inner wall normals"), MinAlignment > 0.9999);
+	FBambooStalkParams Wider = Params;
+	Wider.DiaphragmBlendHeight = 3.f;
+	TArray<FBambooMeshSection> WideSections;
+	BuildFullSections(Wider, WideSections);
+	const auto& WideWall = WideSections[FBambooGeometry::SectionInnerWall];
+	// 默认倒角接触线外 3 cm 处应已完全恢复内壁纹理。
+	const double End = NodeHeight(Wider) + Wider.DiaphragmFilletRadius + 0.375 * Wider.WallThickness + Wider.DiaphragmBlendHeight;
+	const int32 EndIndex = WideWall.Vertices.IndexOfByPredicate([End](const FVector& P) { return FMath::Abs(P.Z - End) < 0.001; });
+	TestTrue(TEXT("Blend ends at configured height"), WideWall.NodeBlend.IsValidIndex(EndIndex) && WideWall.NodeBlend[EndIndex].Z < 1.e-5);
+	TestTrue(TEXT("Diaphragm meets the cut annulus"), FMath::IsNearlyEqual(Rim, 0.44, 1.e-5));
+	return true;
+}
+
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FBambooCutFaceUvTest,
 	"Wind.Bamboo.Geometry.CutFaceUvMatchesTexture",
 	EAutomationTestFlags::EditorContext | EAutomationTestFlags::ProductFilter)
@@ -499,7 +628,7 @@ bool FBambooCutFaceUvTest::RunTest(const FString& Parameters)
 		MinV = FMath::Min(MinV, static_cast<float>(UV.Y));
 		MaxV = FMath::Max(MaxV, static_cast<float>(UV.Y));
 	}
-	TestTrue(TEXT("The wall wraps exactly once around U"), MinU >= 0.0f && MaxU < 1.0f);
+	TestTrue(TEXT("The wall wraps exactly once around U"), MinU >= 0.0f && MaxU == 1.0f);
 
 	// V 是「高度 / 节间高度」：节落在整数 V 上，带节环细节的外壁贴图才能对齐隆起
 	const float BayHeight = Params.Height / FMath::Max(static_cast<float>(Params.NodeCount), 1.0f);
@@ -535,7 +664,7 @@ bool FBambooCutFaceUvTest::RunTest(const FString& Parameters)
 			++VerticesAtInnerRim;
 		}
 	}
-	TestTrue(TEXT("The diaphragm rim lines up with the inner wall"),
+	TestTrue(TEXT("Both annuli sample the inner cut rim"),
 		VerticesAtInnerRim >= 2 * Params.SideCount);
 
 	FBambooCutPlane Plane;
@@ -680,6 +809,82 @@ bool FBambooSequentialCutsTest::RunTest(const FString& Parameters)
 	TestTrue(TEXT("The sliced-off pieces plus the final stump add up to the whole stalk"),
 		FMath::Abs(SumPieces + FBambooGeometry::ComputeVolume(Standing) - FullVolume) < FullVolume * 0.002f);
 
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FBambooBranchTest, "Wind.Bamboo.Branches.GenerationAndCuts",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::ProductFilter)
+
+bool FBambooBranchTest::RunTest(const FString& Parameters)
+{
+	FBambooStalkParams Stalk;
+	Stalk.NodeCount = 5;
+	FBambooBranchParams Params;
+	Params.BranchSet = NewObject<UBambooBranchSet>();
+	auto& Variant = Params.BranchSet->Variants.AddDefaulted_GetRef();
+	Variant.Mesh = NewObject<UStaticMesh>();
+	Variant.RootOffset = FVector(1, 2, 3);
+	Params.StartHeightRatio = 0.f;
+	Params.BranchProbability = 1.f;
+	Params.MinBranchesPerNode = Params.MaxBranchesPerNode = 2;
+	const auto First = BambooBranches::Generate(Stalk, Params);
+	const auto Second = BambooBranches::Generate(Stalk, Params);
+	if (!TestEqual(TEXT("Two branches per internal node"), First.Num(), 8)
+		|| !TestEqual(TEXT("Repeatable count"), Second.Num(), First.Num()))
+	{
+		return false;
+	}
+	for (int32 I = 0; I < First.Num(); ++I)
+	{
+		const auto& Item = First[I];
+		TestTrue(TEXT("Stable transform"), Item.LocalTransform.Equals(Second[I].LocalTransform));
+		const FVector Root = Item.LocalTransform.TransformPosition(Variant.RootOffset);
+		TestTrue(TEXT("Inset measured from attachment"), FMath::IsNearlyEqual(
+			FVector::Distance(Root, Item.Anchor), double(Params.RootInset), 1.e-5));
+	}
+	// 无需生成渲染组件即可检查整冠模式的平面限制。
+	auto* Crown = NewObject<UBambooBranchComponent>();
+	Params.bCutBelowBranchesOnly = true;
+	Crown->Rebuild(Stalk, Params, {});
+	FBambooCutPlane Limit;
+	Limit.Point.Z = First[0].Anchor.Z;
+	TestFalse(TEXT("Cut at lowest root rejected"), Crown->AllowsCut(Limit));
+	Limit.Point.Z -= 1.0;
+	TestTrue(TEXT("Horizontal cut below crown allowed"), Crown->AllowsCut(Limit));
+	Limit.Normal = FVector(1, 0, 1).GetSafeNormal();
+	TestFalse(TEXT("Sloping cut reaches crown"), Crown->AllowsCut(Limit));
+	Limit.Point.Z -= 20.0;
+	TestTrue(TEXT("Low sloping cut allowed"), Crown->AllowsCut(Limit));
+	Crown->Rebuild(Stalk, Params, {Limit});
+	Limit.Point.Z += 50.0;
+	TestTrue(TEXT("Bare stump has no crown restriction"), Crown->AllowsCut(Limit));
+	Params.bEnableBranches = false;
+	TestTrue(TEXT("Disabled stalk is bare"), BambooBranches::Generate(Stalk, Params).IsEmpty());
+
+	// 同节的两个枝条分列斜切面两侧，模型原点和实际连接点分开判断。
+	TArray<FBambooBranchInstance> Standing;
+	for (const FVector& Root : { FVector(3, 0, 100), FVector(-3, 0, 100), FVector(0, 2, 50) })
+	{
+		Standing.Add({0, Root, FTransform(Root + FVector(0, 0, 10))});
+	}
+	const FTransform StalkWorld(FRotator(20, 45, 0), FVector(500, -90, 30), FVector(1.3));
+	const FTransform PieceWorld = FTransform(FVector(0, 0, 100)) * StalkWorld;
+	const FTransform Expected = Standing[0].LocalTransform * StalkWorld;
+	FBambooCutPlane Plane;
+	Plane.Normal = FVector(1, 0, 1).GetSafeNormal();
+	Plane.Point = FVector(0, 0, 100);
+	TArray<FBambooBranchInstance> Piece;
+	BambooBranches::Split(Standing, Plane, StalkWorld.GetRelativeTransform(PieceWorld), Piece);
+	if (!TestEqual(TEXT("Oblique cut splits a node"), Piece.Num(), 1))
+	{
+		return false;
+	}
+	TestTrue(TEXT("Branch stays in place"), (Piece[0].LocalTransform * PieceWorld).Equals(Expected));
+	Plane.Point.Z = 70;
+	Plane.Normal = FVector::UpVector;
+	BambooBranches::Split(Standing, Plane, FTransform::Identity, Piece);
+	TestEqual(TEXT("Second cut transfers only remaining upper branch"), Piece.Num(), 1);
+	TestEqual(TEXT("Lowest branch remains"), Standing.Num(), 1);
 	return true;
 }
 
