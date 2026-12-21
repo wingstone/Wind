@@ -39,7 +39,7 @@ return normalize(float3(slope, 1));
 
 只需要高度时可直接使用 `return Fluid2DSampleSnow(WorldXY).g;`。两种接口返回相同的有符号压深。
 
-原始压深 D 独立保存。先对 D 做水平和垂直各 9 次采样的可分离高斯模糊，得到 B。最终 `FinalDepth = D - RidgeStrength * max(B - D, 0)`。RidgeWidth 为采样半径，默认 6 cm，标准差为半径的一半。RidgeStrength 默认 0.18。任一设为 0 即跳过模糊。雪脊不写回接触历史，站立不会持续堆高。由 FinalDepth 计算形变遮罩和中心差分法线，仅对法线再做 3×3 加权平滑。1024² 时双缓冲压深之外还需 2 MiB 最终深度、8 MiB 表面纹理及开启隆起时的 2 MiB 临时水平模糊纹理。
+原始压深 D 独立保存。先对 D 做水平和垂直各 9 次采样的可分离高斯模糊，得到 B。将 B 除以雪厚 H 并限制在 [0,1]，再计算向上位移曲线 `S = sin(lerp(π, -π/2, saturate(B/H)))`。B 为 0 时直接取 0。按材质向下为正的约定，`FinalDepth = -H * S * (S > 0 ? RidgeStrength : 1)`。B 为 H/3 时雪脊最高，2H/3 时回到雪面，超过 2H/3 才出现下陷。窄小或很浅的接触可能只产生隆起。RidgeWidth 为采样半径，默认 6 cm，标准差为半径的一半。RidgeStrength 默认 0.18。任一设为 0 即跳过模糊。雪脊不写回接触历史，站立不会持续堆高。由 FinalDepth 计算形变遮罩和中心差分法线，仅对法线再做 3×3 加权平滑。1024² 时双缓冲压深之外还需 2 MiB 最终深度、8 MiB 表面纹理及开启隆起时的 2 MiB 临时水平模糊纹理。
 
 参考 [SIGGRAPH 2020 的 The Technical Art of The Last of Us Part II](https://www.advances.realtimerendering.com/s2020/index.html) 中的可变形积雪与高度图主题。以上采样核、通道和参数为本项目实现。
 

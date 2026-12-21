@@ -27,7 +27,9 @@
 
 ## 注释
 
+- 所有项目内的文本文件都使用注释"// Copyright TADemo. All Rights Reserved."
 - 所有非copyright的注释都使用中文。
+- 所有编辑器内供用户修改的参数都要添加注释
 
 ## GC 与对象指针
 

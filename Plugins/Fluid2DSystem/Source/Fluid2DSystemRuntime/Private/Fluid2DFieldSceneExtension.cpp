@@ -972,7 +972,7 @@ class FFluid2DSnowRidgeCS : public FGlobalShader
 		SHADER_PARAMETER_RDG_TEXTURE(Texture2D, BlurSource)
 		SHADER_PARAMETER(float, RidgeRadiusUV)
 		SHADER_PARAMETER_SAMPLER(SamplerState, RidgeSampler)
-		SHADER_PARAMETER_RDG_TEXTURE(Texture2D, Compression)
+		SHADER_PARAMETER(float, Thickness)
 		SHADER_PARAMETER_RDG_TEXTURE_UAV(RWTexture2D<float>, Result)
 	END_SHADER_PARAMETER_STRUCT()
 };
@@ -1034,7 +1034,7 @@ static void ApplySnowFrame(FRDGBuilder& GraphBuilder, FFluid2DSolverLayer& Layer
 		Ridge->RidgeStrength = FMath::Clamp(Config.RidgeStrength, 0.f, 1.f);
 		Ridge->RidgeRadiusUV = Config.RidgeWidth / Width;
 		Ridge->RidgeSampler = TStaticSamplerState<SF_Bilinear, AM_Clamp, AM_Clamp>::GetRHI();
-		Ridge->Compression = Compression;
+		Ridge->Thickness = Params->Thickness;
 		FRDGTextureRef Horizontal = GraphBuilder.CreateTexture(Output->Desc, TEXT("Snow.BlurX"));
 		Ridge->HorizontalPass = 1;
 		Ridge->BlurSource = Compression;

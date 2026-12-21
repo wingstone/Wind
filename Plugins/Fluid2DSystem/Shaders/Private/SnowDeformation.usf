@@ -47,7 +47,6 @@ void SnowCS(uint3 Id : SV_DispatchThreadID)
 float RidgeStrength;
 float RidgeRadiusUV;
 SamplerState RidgeSampler;
-Texture2D Compression;
 Texture2D BlurSource;
 uint HorizontalPass;
 
@@ -74,8 +73,12 @@ void SnowRidgeCS(uint3 Id : SV_DispatchThreadID)
 		Result[Id.xy] = BlurredDepth;
 		return;
 	}
-	float Depth = Compression.Load(int3(Id.xy, 0)).r;
-	float FinalDepth = Depth - RidgeStrength * max(BlurredDepth - Depth, 0.0);
+	// The sine is an upward displacement. The material stores positive depth downwards.
+	const float SnowPi = 3.14159265359;
+	float T = saturate(BlurredDepth / max(Thickness, 1e-6));
+	float Phase = lerp(SnowPi, -0.5 * SnowPi, T);
+	float Profile = T > 0.0 ? sin(Phase) : 0.0;
+	float FinalDepth = -Thickness * Profile * (Profile > 0.0 ? RidgeStrength : 1.0);
 	Result[Id.xy] = FinalDepth;
 }
 
