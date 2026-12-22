@@ -26,7 +26,7 @@ uint   ResolutionY;
 uint   ResolutionZ;
 float  DeltaTime;
 float3 PrevFieldOrigin;
-float  Padding0;
+float  DensityRetention;
 
 Texture3D<float4> PrevField;
 SamplerState PrevFieldSampler;
@@ -94,7 +94,7 @@ void MainCS(uint3 DispatchThreadId : SV_DispatchThreadID)
 	float3 UVW = (float3(DispatchThreadId) + 0.5) / Resolution;
 	float3 WorldPos = FieldOrigin + UVW * FieldExtent;
 
-	float4 Result = float4(0, 0, 0, 0);
+	float4 Result = PrevField.Load(int4(DispatchThreadId, 0));
 
 	if (DeltaTime > 0.0)
 	{
@@ -113,7 +113,9 @@ void MainCS(uint3 DispatchThreadId : SV_DispatchThreadID)
 		Result = PrevField.SampleLevel(PrevFieldSampler, BacktraceUVW, 0);
 
 		// Apply dissipation
-		Result *= Dissipation;
+		Result.xyz *= Dissipation;
+		bool Inside = all(BacktracePos >= PrevFieldOrigin) && all(BacktracePos <= PrevFieldOrigin + FieldExtent);
+		Result.w = Inside ? Result.w * DensityRetention : 0;
 	}
 
 	OutputField[DispatchThreadId] = Result;

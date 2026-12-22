@@ -2,6 +2,8 @@
 
 #include "WindSubsystem.h"
 #include "WindFieldSourceComponent.h"
+#include "WindFieldDensityVolumeComponent.h"
+#include "Materials/MaterialInterface.h"
 #include "WindFieldDirectionalComponent.h"
 #include "WindFieldConfigComponent.h"
 #include "WindSystemSettings.h"
@@ -47,6 +49,11 @@ void UWindSubsystem::Deinitialize()
 	RegisteredConfigComponents.Empty();
 	DirectionalWindComponent = nullptr;
 	Super::Deinitialize();
+}
+
+bool UWindSubsystem::IsTickableInEditor() const
+{
+	return GetWorld() && GetWorld()->WorldType == EWorldType::Editor;
 }
 
 void UWindSubsystem::Tick(float DeltaTime)
@@ -271,9 +278,19 @@ void UWindSubsystem::UpdateWindField()
 		}
 	}
 
-	if (Sources.Num() == 0 && !DirectionalData.IsValid())
+	TArray<FWindDensitySource> Density;
+	for (const auto& Weak : DensityVolumes)
 	{
-		return;
+		const auto* Volume = Weak.Get();
+		if (!Volume || !Volume->bEnabled || !Volume->GetVisibleFlag() || !IsValid(Volume->DensityMaterial)
+			|| Volume->GetScaledBoxExtent().GetAbsMin() < KINDA_SMALL_NUMBER)
+		{
+			continue;
+		}
+		Density.Add(FWindDensitySource{TStrongObjectPtr<UObject>(Volume->DensityMaterial.Get()),
+			Volume->DensityMaterial->GetRenderProxy(), Volume->GetComponentTransform(),
+			Volume->GetUnscaledBoxExtent(), FMath::Max(Volume->DensityRate, 0.f), Volume->EdgeFade,
+			uint32(Volume->InjectionMode), Volume->Consumed, Volume->GetImpulseSerial()});
 	}
 
 	const FVector3f Center = FVector3f(GetFieldCenterPosition());
@@ -282,13 +299,13 @@ void UWindSubsystem::UpdateWindField()
 	const FWindFieldConfig Config = WindFieldConfig;
 
 	ENQUEUE_RENDER_COMMAND(WindField_UpdateSources)(
-		[WorldScene = GetWorld()->Scene, Sources = MoveTemp(Sources), Center, Time, Delta, Config, DirectionalData = MoveTemp(DirectionalData)](FRHICommandListImmediate& RHICmdList)
+		[WorldScene = GetWorld()->Scene, Density = MoveTemp(Density), Sources = MoveTemp(Sources), Center, Time, Delta, Config, DirectionalData = MoveTemp(DirectionalData)](FRHICommandListImmediate& RHICmdList) mutable
 		{
 			if (WorldScene->GetRenderScene())
 			{
 				if (FWindFieldSceneExtension* Ext = WorldScene->GetRenderScene()->GetExtensionPtr<FWindFieldSceneExtension>())
 				{
-					Ext->SetSourceData_RenderThread(Sources, Center, Time, Delta, Config, DirectionalData);
+					Ext->SetSourceData_RenderThread(MoveTemp(Density), Sources, Center, Time, Delta, Config, DirectionalData);
 				}
 			}
 		});

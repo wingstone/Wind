@@ -74,6 +74,18 @@ struct WINDSYSTEMRUNTIME_API FWindFieldConfig
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Wind Field", meta = (ClampMin = "0.8", ClampMax = "1.0"))
 	float Dissipation = 0.98f;
 
+	/** 密度指数衰减的半衰期（秒）。 */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Wind Field|Density", meta=(ClampMin="0.001"))
+	float DensityHalfLife = 3.f;
+
+	/** 密度扩散系数，0 表示不扩散。 */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Wind Field|Density", meta=(ClampMin="0"))
+	float DensityDiffusion = 0.f;
+
+	/** 体素密度上限。 */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Wind Field|Density", meta=(ClampMin="0", ClampMax="65000"))
+	float MaxDensity = 1.f;
+
 	/** Simulation time step (seconds) */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Wind Field", meta = (ClampMin = "0.0", ClampMax = "0.1"))
 	float TimeStep = 0.016f;

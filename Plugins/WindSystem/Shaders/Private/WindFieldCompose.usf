@@ -85,6 +85,7 @@ void MainCS(uint3 DispatchThreadId : SV_DispatchThreadID)
 
 	// Final output = simulation + directional wind
 	float4 Result = 0.0f;
+	Result.w = SimVel.w;
 	Result.xyz = SimVel.xyz + DirWind;
 
 	OutputField[DispatchThreadId] = Result;

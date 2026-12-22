@@ -39,6 +39,7 @@ END_SHADER_PARAMETER_STRUCT()
 // ---------------------------------------------------------------------------
 // VM function name constants
 // ---------------------------------------------------------------------------
+static const FName NAME_SampleWindDensity(TEXT("SampleWindDensity"));
 static const FName NAME_SampleWindVelocity(TEXT("SampleWindVelocity"));
 static const FName NAME_GetDirectionalWind(TEXT("GetDirectionalWind"));
 
@@ -144,6 +145,11 @@ void UNiagaraDataInterfaceWindField::GetFunctionsInternal(TArray<FNiagaraFunctio
 		Sig.Inputs.Add(FNiagaraVariable(FNiagaraTypeDefinition(GetClass()), TEXT("WindField")));
 		Sig.Inputs.Add(FNiagaraVariable(FNiagaraTypeDefinition::GetVec3Def(), TEXT("WorldPosition")));
 		Sig.Outputs.Add(FNiagaraVariable(FNiagaraTypeDefinition::GetVec3Def(), TEXT("Velocity")));
+		OutFunctions.Add(Sig);
+		Sig.Name = NAME_SampleWindDensity;
+		Sig.bSupportsCPU = false;
+		Sig.Outputs.Reset();
+		Sig.Outputs.Add(FNiagaraVariable(FNiagaraTypeDefinition::GetFloatDef(), TEXT("Density")));
 		OutFunctions.Add(Sig);
 	}
 	{
@@ -251,6 +257,16 @@ bool UNiagaraDataInterfaceWindField::GetFunctionHLSL(
 		{TEXT("FunctionName"), FunctionInfo.InstanceName},
 	};
 
+	if (FunctionInfo.DefinitionName == NAME_SampleWindDensity)
+	{
+		OutHLSL += FString::Format(TEXT(
+			"void {FunctionName}(float3 WorldPos, out float Density)\n"
+			"{\n"
+			"    float3 UVW = (WorldPos - {ParameterName}_WindFieldOrigin) * {ParameterName}_WindFieldInvExtent;\n"
+			"    Density = all(UVW >= 0) && all(UVW <= 1) ? {ParameterName}_WindFieldTexture.SampleLevel({ParameterName}_WindFieldSampler, UVW, 0).w : 0;\n"
+			"}\n"), Args);
+		return true;
+	}
 	if (FunctionInfo.DefinitionName == NAME_SampleWindVelocity)
 	{
 		OutHLSL += FString::Format(TEXT(

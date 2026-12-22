@@ -28,6 +28,8 @@ class WINDSYSTEMRUNTIME_API UWindSubsystem : public UTickableWorldSubsystem
 	GENERATED_BODY()
 
 public:
+	TArray<TWeakObjectPtr<class UWindFieldDensityVolumeComponent>> DensityVolumes;
+
 
 	UWindSubsystem();
 
@@ -37,6 +39,7 @@ public:
 
 	// UTickableWorldSubsystem interface
 	virtual void Tick(float DeltaTime) override;
+	virtual bool IsTickableInEditor() const override;
 	virtual TStatId GetStatId() const override;
 	virtual bool DoesSupportWorldType(const EWorldType::Type WorldType) const override;
 

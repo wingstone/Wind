@@ -17,8 +17,15 @@ DEFINE_LOG_CATEGORY_STATIC(LogWindFieldSceneExtension, Log, All);
 static TAutoConsoleVariable<int32> CVarWindFieldDebugSlice(
 	TEXT("r.WindField.DebugSlice"),
 	1,
-	TEXT("Enable wind field 3D slice debug visualization (0 = off, 1 = on)"),
+	TEXT("Enable wind field 3D slice debug visualization (0 = off, 1 = velocity, 2 = density)"),
 	ECVF_RenderThreadSafe);
+
+#if !UE_BUILD_SHIPPING
+static TAutoConsoleVariable<int32> CVarWindDensityProbe(
+	TEXT("r.WindField.DensityProbe"), 0,
+	TEXT("Set a new positive number to read back density statistics once. This stalls the GPU."),
+	ECVF_RenderThreadSafe);
+#endif
 
 IMPLEMENT_SCENE_EXTENSION(FWindFieldSceneExtension);
 
@@ -63,6 +70,7 @@ ISceneExtensionRenderer* FWindFieldSceneExtension::CreateRenderer(
 }
 
 void FWindFieldSceneExtension::SetSourceData_RenderThread(
+	TArray<FWindDensitySource>&& Density,
 	const TArray<FGPUWindSourceData>& InSources,
 	const FVector3f& InCenter,
 	float InTime,
@@ -71,6 +79,12 @@ void FWindFieldSceneExtension::SetSourceData_RenderThread(
 	const FWindDirectionalData& InDirectionalData)
 {
 	check(IsInRenderingThread());
+	DensitySources = MoveTemp(Density);
+	bHasDensityHistory |= !DensitySources.IsEmpty();
+	if (!DensitySources.IsEmpty())
+	{
+		UE_LOG(LogWindFieldSceneExtension, VeryVerbose, TEXT("Density sources: %d"), DensitySources.Num());
+	}
 	CurrentSources = InSources;
 	PrevFieldCenter = FieldCenter;
 	FieldCenter = InCenter;
@@ -261,7 +275,8 @@ void FWindFieldSceneExtension::FUpdater::PreSceneUpdate(
 		SceneData->OutWindFieldRT.SafeRelease();
 	}
 
-	if (!SceneData->PrevSimulationRT)
+	const bool bInitialize = !SceneData->PrevSimulationRT;
+	if (bInitialize)
 	{
 		GRenderTargetPool.FindFreeElement(GraphBuilder.RHICmdList, Desc,
 			SceneData->PrevSimulationRT, TEXT("WindField.PrevSimulation"));
@@ -272,6 +287,23 @@ void FWindFieldSceneExtension::FUpdater::PreSceneUpdate(
 			SceneData->OutWindFieldRT, TEXT("OutWindFieldRT"));
 	}
 
+	if (bInitialize)
+	{
+		for (const auto& Target : {SceneData->PrevSimulationRT, SceneData->OutWindFieldRT})
+		{
+			AddClearUAVPass(GraphBuilder, GraphBuilder.CreateUAV(GraphBuilder.RegisterExternalTexture(Target)), FVector4f::Zero());
+		}
+	}
+	if (SceneData->DensitySources.IsEmpty())
+	{
+		Simulate(GraphBuilder, nullptr);
+	}
+}
+
+void FWindFieldSceneExtension::FUpdater::Simulate(FRDGBuilder& GraphBuilder, const FSceneView* View, FSceneUniformBuffer* Uniforms)
+{
+	const FWindFieldConfig& Config = SceneData->CurrentConfig;
+	const FIntVector Res = Config.Resolution.ComponentMax(FIntVector(1));
 	// Transient intermediate texture description reused for all in-flight fields.
 	FRDGTextureDesc IntermediateDesc = FRDGTextureDesc::Create3D(
 		FIntVector(Res.X, Res.Y, Res.Z),
@@ -285,7 +317,7 @@ void FWindFieldSceneExtension::FUpdater::PreSceneUpdate(
 	FRDGTextureRef PrevSimTex = GraphBuilder.RegisterExternalTexture(SceneData->PrevSimulationRT);
 	FRDGTextureRef PrevWindFieldTex = PrevSimTex;
 
-	if (!SceneData->bNeedsUpdate || (SceneData->CurrentSources.Num() == 0 && !SceneData->DirectionalData.IsValid()))
+	if (!SceneData->bNeedsUpdate || (SceneData->CurrentSources.Num() == 0 && !SceneData->DirectionalData.IsValid() && !SceneData->bHasDensityHistory))
 	{
 		// Skip both scroll and simulation this frame — scroll offset remains pending until the next simulated frame.
 		return;
@@ -345,7 +377,7 @@ void FWindFieldSceneExtension::FUpdater::PreSceneUpdate(
 		Params->ResolutionZ = Res.Z;
 		Params->DeltaTime = SceneData->DeltaTime;
 		Params->PrevFieldOrigin = FieldOrigin;
-		Params->Padding0 = 0.0f;
+		Params->DensityRetention = FMath::Exp2(-SceneData->DeltaTime / FMath::Max(Config.DensityHalfLife, 0.001f));
 		Params->PrevField = GraphBuilder.CreateSRV(PrevWindFieldTex);
 		Params->PrevFieldSampler = TStaticSamplerState<SF_Trilinear, AM_Clamp, AM_Clamp, AM_Clamp>::GetRHI();
 		Params->OutputField = GraphBuilder.CreateUAV(WindFieldTex);
@@ -410,6 +442,7 @@ void FWindFieldSceneExtension::FUpdater::PreSceneUpdate(
 	// Pass 2: Force Injection — local wind sources
 	// Output: WindFieldTex
 	// ====================================================================
+	if (SourceCount > 0)
 	{
 		TShaderMapRef<FWindFieldForceCS> ForceShader(ShaderMap);
 
@@ -436,6 +469,14 @@ void FWindFieldSceneExtension::FUpdater::PreSceneUpdate(
 			ForceShader,
 			Params,
 			GroupCount);
+	}
+
+	if (View && Uniforms)
+	{
+		AddWindDensityPasses(GraphBuilder, *View, *Uniforms, WindFieldTex, Config,
+			SceneData->WorldGridCenter - FVector3f(Config.WorldExtent) * 0.5f,
+			SceneData->DensitySources);
+		SceneData->DensitySources.Reset();
 	}
 
 	// Diffusion writes into the persistent PrevSimulationRT so it can be:
@@ -491,6 +532,7 @@ void FWindFieldSceneExtension::FUpdater::PreSceneUpdate(
 			Params->DeltaTime = SceneData->DeltaTime;
 			Params->FieldExtent = FVector3f(Config.WorldExtent);
 			Params->Viscosity = Config.Viscosity;
+			Params->DensityDiffusion = FMath::Max(Config.DensityDiffusion, 0.f) / NumIterations;
 			Params->ResolutionX = Res.X;
 			Params->ResolutionY = Res.Y;
 			Params->ResolutionZ = Res.Z;
@@ -574,6 +616,29 @@ void FWindFieldSceneExtension::FUpdater::PreSceneUpdate(
 		AddCopyTexturePass(GraphBuilder, DiffusionOutputTarget, OutWindFieldTex);
 	}
 	
+#if !UE_BUILD_SHIPPING
+	// 每次请求不同的正整数触发一次密度读回
+	const int32 Probe = CVarWindDensityProbe.GetValueOnRenderThread();
+	if (Probe > 0 && Probe != SceneData->LastDensityProbe && SceneData->bHasDensityHistory)
+	{
+		SceneData->LastDensityProbe = Probe;
+		AddReadbackTexturePass(GraphBuilder, RDG_EVENT_NAME("WindField.DensityProbe"), OutWindFieldTex,
+			[OutWindFieldTex, Res, Probe](FRHICommandListImmediate& Cmd)
+			{
+				TArray<FFloat16Color> Voxels;
+				Cmd.Read3DSurfaceFloatData(OutWindFieldTex->GetRHI(), FIntRect(0, 0, Res.X, Res.Y), FIntPoint(0, Res.Z), Voxels);
+				float Peak = 0.f;
+				double Sum = 0.;
+				for (const FFloat16Color& Voxel : Voxels)
+				{
+					Peak = FMath::Max(Peak, Voxel.A.GetFloat());
+					Sum += Voxel.A.GetFloat();
+				}
+				UE_LOG(LogWindFieldSceneExtension, Log, TEXT("DensityProbe %d voxels=%d peak=%g sum=%g"), Probe, Voxels.Num(), Peak, Sum);
+			});
+	}
+#endif
+
 	// Mark texture as globally readable for subsequent passes and material sampling
 	GraphBuilder.UseExternalAccessMode(OutWindFieldTex, ERHIAccess::SRVMask, ERHIPipeline::All);
 
@@ -615,7 +680,7 @@ void FWindFieldSceneExtension::FUpdater::PreSceneUpdate(
 		DebugParams->VolumeResY = Res.Y;
 		DebugParams->VolumeResZ = Res.Z;
 		DebugParams->SliceCols = SliceCols;
-		DebugParams->Padding0 = 0;
+		DebugParams->ShowDensity = CVarWindFieldDebugSlice.GetValueOnRenderThread() == 2;
 		DebugParams->Padding1 = 0;
 		DebugParams->Padding2 = 0;
 		DebugParams->WindFieldVolume = GraphBuilder.CreateSRV(OutWindFieldTex);
@@ -683,7 +748,7 @@ namespace WindField
 		OutParams.WindFieldPad1 = 0.0f;
 		OutParams.WindFieldDirectionalDirection = FVector3f::ZeroVector;
 		OutParams.WindFieldDirectionalStrength = 0.0f;
-		OutParams.WindFieldTexture = GraphBuilder.CreateSRV(GSystemTextures.GetWhiteDummy(GraphBuilder));
+		OutParams.WindFieldTexture = GraphBuilder.CreateSRV(GSystemTextures.GetVolumetricBlackDummy(GraphBuilder));
 		OutParams.WindFieldSampler = TStaticSamplerState<SF_Trilinear, AM_Clamp, AM_Clamp, AM_Clamp>::GetRHI();
 		OutParams.WindFieldDebugSlice = GraphBuilder.CreateSRV(GSystemTextures.GetBlackDummy(GraphBuilder));
 		OutParams.WindFieldDebugSliceSampler = TStaticSamplerState<SF_Bilinear, AM_Clamp, AM_Clamp, AM_Clamp>::GetRHI();
@@ -705,6 +770,13 @@ void FWindFieldSceneExtension::FRenderer::UpdateSceneUniformBuffer(
 	FSceneUniformBuffer& Buffer)
 {
 	check(IsInRenderingThread());
+	// 场景更新时先注入密度，使用首视图进行材质计算
+	const auto* Family = GetSceneRenderer().GetViewFamily();
+	if (SceneData->bNeedsUpdate && !SceneData->DensitySources.IsEmpty() && SceneData->PrevSimulationRT
+		&& Family && !Family->Views.IsEmpty() && Family->Views[0]->ViewUniformBuffer.IsValid())
+	{
+		FUpdater(SceneData).Simulate(GraphBuilder, Family->Views[0], &Buffer);
+	}
 
 	FWindFieldParameters Params;
 	const FWindFieldConfig& Config = SceneData->CurrentConfig;
@@ -741,7 +813,7 @@ void FWindFieldSceneExtension::FRenderer::UpdateSceneUniformBuffer(
 	}
 	else
 	{
-		Params.WindFieldTexture = GraphBuilder.CreateSRV(GSystemTextures.GetWhiteDummy(GraphBuilder));
+		Params.WindFieldTexture = GraphBuilder.CreateSRV(GSystemTextures.GetVolumetricBlackDummy(GraphBuilder));
 	}
 	Params.WindFieldSampler = TStaticSamplerState<SF_Trilinear, AM_Clamp, AM_Clamp, AM_Clamp>::GetRHI();
 

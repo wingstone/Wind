@@ -4,11 +4,30 @@
 
 #include "CoreMinimal.h"
 #include "SceneExtensions.h"
+#include "UObject/StrongObjectPtr.h"
 #include "RenderGraphResources.h"
 #include "WindFieldTypes.h"
 
 class FRDGBuilder;
+class FSceneView;
 class FSceneUniformBuffer;
+
+struct FWindDensitySource
+{
+	// 保持材质对象存活，供渲染线程访问
+	TStrongObjectPtr<UObject> MaterialOwner;
+	const class FMaterialRenderProxy* Proxy;
+	FTransform Transform;
+	FVector Extent;
+	float Rate;
+	float Fade;
+	uint32 Mode;
+	TSharedRef<uint64, ESPMode::ThreadSafe> Consumed;
+	uint64 Serial;
+};
+
+void AddWindDensityPasses(FRDGBuilder& Graph, const FSceneView& View, FSceneUniformBuffer& Uniforms, FRDGTextureRef Field,
+	const FWindFieldConfig& Config, FVector3f Origin, const TArray<FWindDensitySource>& Sources);
 
 /**
  * Scene Extension that manages GPU wind field resources and dispatches
@@ -41,6 +60,7 @@ public:
 		FUpdater(FWindFieldSceneExtension* InExtension) : SceneData(InExtension) {}
 
 		virtual void PreSceneUpdate(FRDGBuilder& GraphBuilder, const FScenePreUpdateChangeSet& ChangeSet) override;
+		void Simulate(FRDGBuilder& GraphBuilder, const FSceneView* View, FSceneUniformBuffer* Uniforms = nullptr);
 		virtual void PostSceneUpdate(FRDGBuilder& GraphBuilder, const FScenePostUpdateChangeSet& ChangeSet) override;
 
 	private:
@@ -83,6 +103,7 @@ public:
 
 	/** Called from render thread via ENQUEUE_RENDER_COMMAND */
 	void SetSourceData_RenderThread(
+		TArray<FWindDensitySource>&& Density,
 		const TArray<FGPUWindSourceData>& InSources,
 		const FVector3f& InCenter,
 		float InTime,
@@ -123,6 +144,9 @@ private:
 	TRefCountPtr<IPooledRenderTarget> OutWindFieldRT;
 
 	// --- Current frame data (render thread) ---
+	TArray<FWindDensitySource> DensitySources;
+	bool bHasDensityHistory = false;
+	int32 LastDensityProbe = 0;
 	TArray<FGPUWindSourceData> CurrentSources;
 	FVector3f FieldCenter = FVector3f::ZeroVector;
 	FVector3f PrevFieldCenter = FVector3f::ZeroVector;

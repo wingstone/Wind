@@ -1,0 +1,67 @@
+﻿// Copyright TADemo. All Rights Reserved.
+
+#include "/Engine/Private/Common.ush"
+#define SUPPORT_CONTACT_SHADOWS 0
+#define EYE_ADAPTATION_LOOSE_PARAMETERS 1
+#include "/Engine/Generated/Material.ush"
+
+float4x4 WindWorldToBox;
+float4x4 WindBoxToWorld;
+float3 WindGridOrigin;
+float3 WindCellSize;
+int3 WindStart;
+int3 WindSize;
+float4 WindSettings;
+uint WindMode;
+RWTexture3D<float4> WindOutput;
+
+// 注入体没有网格图元，坐标由盒变换和体素位置提供。
+FPrimitiveSceneData GetPrimitiveData(FMaterialVertexParameters P) { return (FPrimitiveSceneData)0; }
+FPrimitiveSceneData GetPrimitiveData(FMaterialPixelParameters P) { return (FPrimitiveSceneData)0; }
+
+[numthreads(4,4,4)]
+void MainCS(uint3 Id : SV_DispatchThreadID)
+{
+	if (any(Id >= uint3(WindSize))) return;
+	uint3 Coord = WindStart + Id;
+	float3 Pos = WindGridOrigin + (Coord + 0.5) * WindCellSize;
+	float3 Box = mul(float4(Pos, 1), WindWorldToBox).xyz;
+	float Edge = 1 - max(abs(Box.x), max(abs(Box.y), abs(Box.z)));
+	if (Edge < 0) return;
+
+	ResolvedView = ResolveView();
+	FMaterialPixelParameters P = MakeInitializedMaterialPixelParameters();
+	P.LWCData = MakeMaterialLWCData(P);
+	P.AbsoluteWorldPosition = DFPromote(Pos);
+	P.LWCData.AbsoluteWorldPosition = WSPromote(Pos);
+	P.LWCData.LocalToWorld = WSPromote(WindBoxToWorld);
+	P.LWCData.WorldToLocal = WSPromoteInverse(WindWorldToBox);
+#if NUM_TEX_COORD_INTERPOLATORS > 0
+	P.TexCoords[0] = Box.xy * 0.5 + 0.5;
+#endif
+#if NUM_TEX_COORD_INTERPOLATORS > 1
+	P.TexCoords[1] = float2(Box.z * 0.5 + 0.5, 0);
+#endif
+	FPixelMaterialInputs Inputs;
+	CalcPixelMaterialInputs(P, Inputs);
+	float Value = 0;
+#if TEMPLATE_USES_SUBSTRATE
+	FSubstrateBSDF BSDF = Inputs.FrontMaterial.InlinedBSDF;
+	Value = VOLUMETRICFOGCLOUD_EXTINCTION(BSDF).r;
+#elif !MATERIAL_SHADINGMODEL_UNLIT
+	Value = GetMaterialSubsurfaceDataRaw(Inputs).r;
+#endif
+	Value = clamp(Value, 0, 65000);
+	float Mask = WindSettings.y > 0 ? smoothstep(0, WindSettings.y, Edge) : 1;
+	float Amount = WindSettings.x * Mask;
+	float Step = Amount * WindSettings.z;
+	float4 Field = WindOutput[Coord];
+	if (WindMode == 1)
+		Field.w = lerp(Field.w, Value, 1 - exp(-Step));
+	else if (WindMode == 2)
+		Field.w *= exp(-Step * Value);
+	else
+		Field.w += Value * (WindMode == 3 ? Amount : Step);
+	Field.w = clamp(Field.w, 0, WindSettings.w);
+	WindOutput[Coord] = Field;
+}

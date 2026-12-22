@@ -26,6 +26,7 @@ float3 FieldOrigin;
 float  DeltaTime;
 float3 FieldExtent;
 float  Viscosity;
+float DensityDiffusion;
 uint   ResolutionX;
 uint   ResolutionY;
 uint   ResolutionZ;
@@ -62,7 +63,7 @@ void MainCS(uint3 DispatchThreadId : SV_DispatchThreadID)
 	float3 CellSize = FieldExtent / Resolution;
 	float h2 = dot(CellSize, CellSize) / 3.0; // average h²
 
-	float Alpha = Viscosity * DeltaTime / max(h2, 1e-6);
+	float4 Alpha = float4(Viscosity.xxx, DensityDiffusion) * DeltaTime / max(h2, 1e-6);
 
 	// Sample center + 6 neighbors
 	float4 Center = InputField.SampleLevel(InputFieldSampler, UVW, 0);
@@ -79,7 +80,7 @@ void MainCS(uint3 DispatchThreadId : SV_DispatchThreadID)
 	// Explicit finite difference (forward Euler):
 	//   u_new = u + α·∇²u = u + α·(Σ neighbors - 6·u)
 	// Clamp α to ensure stability (α < 1/6 for 3D).
-	float StableAlpha = min(Alpha, 0.16);
+	float4 StableAlpha = min(Alpha, 0.16);
 	float4 Laplacian = NeighborSum - 6.0 * Center;
 	float4 Result = Center + StableAlpha * Laplacian;
 #else
