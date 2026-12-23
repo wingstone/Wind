@@ -54,6 +54,15 @@ public:
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Interaction")
 	float Width = 0.0f; // Only used for ring shape
 
+	/**
+	 * 固定线段胶囊的半长（仅 CapsuleSegment 形状使用），单位 cm。
+	 * 线段沿组件 Forward 在平面上的投影伸展（Forward 接近竖直时退回 Up，再退回 Right），
+	 * 启用 CustomDirection 时改用自定义方向。为 0 时退化为圆盘。
+	 */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Interaction",
+		meta = (ClampMin = "0", UIMin = "0", EditCondition = "ShapeType == ESourceShapeType::CapsuleSegment", EditConditionHides))
+	float CapsuleHalfLength = 0.0f;
+
 	/** Whether to use a custom interaction direction */
 	// ScriptName keeps this out of the way of CustomDirection below; in Python both names
 	// sanitize to custom_direction, and Python refuses to expose the duplicate.
@@ -92,6 +101,9 @@ public:
 	FFluid2DInteractionData GetCurrentInteractionData() const { return CurrentInteractionData; }
 	bool IsInteractionUseful() const { return bEnableInteraction && bIsInteractionUseful; }
 
+	/** 绘制交互源的平面范围和施力方向。 */
+	void DrawDebug(float Lifetime = 0.f) const;
+
 	/** True when the component is below the rest level of the given solver layer. */
 	UFUNCTION(BlueprintPure, Category = "Fluid2D Interaction Control")
 	bool IsSubmergedIn(EFluidSolverType SolverType) const;
@@ -115,6 +127,14 @@ private:
 	void UnregisterFromSubsystem();
 	
 	void UpdateInteraction(float DeltaTime);
+
+	/**
+	 * 固定线段胶囊的轴向（世界 XY 单位向量，已归一化）。
+	 * 取组件 Forward 的平面投影，接近竖直时退回 Up 的平面投影；
+	 * 启用 CustomDirection 时直接用自定义方向。
+	 */
+	FVector2D GetCapsuleAxis() const;
+
 	bool IsSubmergedAt(const FVector& Position) const;
 
 	/** Solver layer whose flow drives the relative-velocity calculation: lowest enabled target layer, else the primary one. */

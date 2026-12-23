@@ -28,13 +28,20 @@ int InteractionShapeType;
 int InteractionEmissionTypeMask;
 float2 InteractionPosition;
 float2 InteractionPrevPosition;
+float2 InteractionSegmentStart;
+float2 InteractionSegmentEnd;
 float2 InteractionDirection;
+float4 NSInteraction;
 RWTexture2D<float> HeightField;
 RWTexture2D<float2> VelocityField;
 
 float2 GridToWorld(int2 Coord)
 {
+#if APPLY_VELOCITY
+	return (Coord + 0.5) * CellSize + GridOrigin;
+#else
 	return Coord * CellSize + GridOrigin;
+#endif
 }
 
 /** Closest point on segment [A,B] to P (returns the point and its parametric t in [0,1]). */
@@ -57,6 +64,50 @@ void MainCS(uint3 DispatchThreadId : SV_DispatchThreadID)
 
 	float2 WorldPos = GridToWorld(Coord);
 
+#if APPLY_VELOCITY
+	// 仅 NS 层写入速度。圆盘以运动片段中点采样，胶囊沿片段扫掠，固定线段胶囊沿配置的线段采样。
+	float2 Center = (InteractionPrevPosition + InteractionPosition) * 0.5;
+	if (InteractionShapeType == 4)
+	{
+		float T;
+		Center = ClosestPointOnSegment(WorldPos, InteractionPrevPosition, InteractionPosition, T);
+	}
+	else if (InteractionShapeType == 8)
+	{
+		float T;
+		Center = ClosestPointOnSegment(WorldPos, InteractionSegmentStart, InteractionSegmentEnd, T);
+	}
+	float2 Offset = WorldPos - Center;
+	float Distance = length(Offset);
+	bool Ring = InteractionShapeType == 2;
+	float Radius = Ring ? InteractionRadiusWidth : InteractionRadius;
+	float FromCenter = Ring ? abs(Distance - InteractionRadius) : Distance;
+	if (FromCenter >= Radius) return;
+
+	float Weight = pow(1 - smoothstep(0, Radius, FromCenter), InteractionPowerFalloff);
+	float2 Radial = Offset / max(Distance, 1e-4);
+	float2 Target = 0;
+	if (InteractionEmissionTypeMask & 0x1)
+	{
+		float2 Side = float2(-InteractionDirection.y, InteractionDirection.x);
+		float Lateral = clamp(2 * dot(Offset, Side) / Radius, -1, 1);
+		Target = InteractionDirection * InteractionDirectionalStrength
+			+ Side * Lateral * abs(InteractionDirectionalStrength) * NSInteraction.y;
+	}
+	if (InteractionEmissionTypeMask & 0x2)
+		Target += Radial * InteractionOmniStrength;
+	if (InteractionEmissionTypeMask & 0x4)
+		Target += float2(-Radial.y, Radial.x) * InteractionVortexStrength;
+
+	// 指数耦合让相同持续时间的作用在不同帧率下保持一致。
+	if (any(Target != 0))
+	{
+		float Alpha = 1 - exp(-NSInteraction.x * Weight);
+		VelocityField[Coord] = lerp(VelocityField[Coord], Target, Alpha);
+	}
+	float Density = HeightField[Coord] * exp(-NSInteraction.z * Weight);
+	HeightField[Coord] = clamp(Density + InteractionHeightIntensity * Weight, 0, NSInteraction.w);
+#else
 	// Reference center used by omni / vortex (Capsule uses the closest point on the swept segment
 	// so it stays coherent with disk / ring which just use InteractionPosition).
 	float2 ReferenceCenter = InteractionPosition;
@@ -94,29 +145,18 @@ void MainCS(uint3 DispatchThreadId : SV_DispatchThreadID)
 		}
 		ReferenceCenter = Closest;
 	}
+	else if (InteractionShapeType == 8) // CapsuleSegment (fixed segment, independent of motion)
+	{
+		float SegT;
+		float2 Closest = ClosestPointOnSegment(WorldPos, InteractionSegmentStart, InteractionSegmentEnd, SegT);
+		float Distance = length(WorldPos - Closest);
+		if (Distance < InteractionRadius)
+		{
+			Falloff = pow(Distance / InteractionRadius, InteractionPowerFalloff);
+		}
+		ReferenceCenter = Closest;
+	}
 
-	float Height = InteractionHeightIntensity * Falloff;
-	HeightField[Coord] += Height;
-
-#if APPLY_VELOCITY
-	float2 Velocity = 0.0f;
-	if (InteractionEmissionTypeMask & 0x1) // Directional
-	{
-		Velocity += InteractionDirection * InteractionDirectionalStrength * Falloff;
-	}
-	if (InteractionEmissionTypeMask & 0x2) // Omni
-	{
-		float2 OmniDirection = WorldPos - ReferenceCenter;
-		OmniDirection = normalize(OmniDirection);
-		Velocity += OmniDirection * InteractionOmniStrength * Falloff;
-	}
-	if (InteractionEmissionTypeMask & 0x4) // Vortex
-	{
-		float2 ToCenter = ReferenceCenter - WorldPos;
-		float2 TangentialDir = float2(-ToCenter.y, ToCenter.x);
-		TangentialDir = normalize(TangentialDir);
-		Velocity += TangentialDir * InteractionVortexStrength * Falloff;
-	}
-	VelocityField[Coord] += Velocity;
+	HeightField[Coord] += InteractionHeightIntensity * Falloff;
 #endif
 }

@@ -5,6 +5,8 @@
 #include "Fluid2DSystemSettings.h"
 #include "Fluid2DFieldSceneExtension.h"
 #include "Fluid2DInteractionComponent.h"
+#include "Fluid2DDensityVolumeComponent.h"
+#include "Materials/MaterialInterface.h"
 #include "Fluid2DFluidConfigComponent.h"
 #include "Fluid2DFlowVolume.h"
 #include "Engine/Texture2D.h"
@@ -54,6 +56,12 @@ void UFluid2DSubsystem::Deinitialize()
 	Super::Deinitialize();
 }
 
+bool UFluid2DSubsystem::IsTickableInEditor() const
+{
+	return GetWorld() && GetWorld()->WorldType == EWorldType::Editor && !DensityVolumes.IsEmpty()
+		&& FluidConfig.IsSolverTypeEnabled(EFluidSolverType::NavierStokes);
+}
+
 void UFluid2DSubsystem::Tick(float DeltaTime)
 {
 	Super::Tick(DeltaTime);
@@ -63,7 +71,10 @@ void UFluid2DSubsystem::Tick(float DeltaTime)
 		return;
 
 	ScrollWorldGrid();
-	UpdateInteractions();
+	if (IsSolverTypeEnabled(EFluidSolverType::ShallowWater) || IsSolverTypeEnabled(EFluidSolverType::MaskAccumulate))
+	{
+		UpdateInteractions();
+	}
 	UpdateGlobalFlow();
 	UpdateSolverStepRequests(DeltaTime);
 }
@@ -76,6 +87,16 @@ TStatId UFluid2DSubsystem::GetStatId() const
 bool UFluid2DSubsystem::DoesSupportWorldType(const EWorldType::Type WorldType) const
 {
 	return WorldType == EWorldType::Game || WorldType == EWorldType::PIE || WorldType == EWorldType::Editor || WorldType == EWorldType::GamePreview;
+}
+
+void UFluid2DSubsystem::RegisterDensityVolume(UFluid2DDensityVolumeComponent* Volume)
+{
+	DensityVolumes.AddUnique(Volume);
+}
+
+void UFluid2DSubsystem::UnregisterDensityVolume(UFluid2DDensityVolumeComponent* Volume)
+{
+	DensityVolumes.Remove(Volume);
 }
 
 void UFluid2DSubsystem::RegisterInteractionComponent(UFluid2DInteractionComponent* Component)
@@ -221,6 +242,54 @@ void UFluid2DSubsystem::ScrollWorldGrid()
 	}
 }
 
+void UFluid2DSubsystem::CollectNSInteractions(float DeltaTime, float PendingTime, int32 NumSteps,
+	TArray<TArray<FFluid2DInteractionData>>& OutSteps)
+{
+	const float Step = FMath::Max(FluidConfig.NavierStokes.TimeStep, 1.e-4f);
+	OutSteps.SetNum(NumSteps);
+	if (NumSteps > 0)
+	{
+		OutSteps[0] = MoveTemp(PartialNSInteractions);
+	}
+
+	// 将本帧轨迹按固定步边界切开。卡顿超出追帧上限时只保留最近一段。
+	const float End = NumSteps * Step + PendingSteps[Fluid2DSolverType::ToIndex(EFluidSolverType::NavierStokes)].PendingTime;
+	const float Start = End - DeltaTime;
+	for (UFluid2DInteractionComponent* Component : RegisteredInteractionComponents)
+	{
+		if (!IsValid(Component) || !Component->IsInteractionUseful() || !Component->IsSubmergedIn(EFluidSolverType::NavierStokes))
+		{
+			continue;
+		}
+		const FFluid2DInteractionData Input = Component->GetCurrentInteractionData();
+		if (!Input.AppliesTo(EFluidSolverType::NavierStokes))
+		{
+			continue;
+		}
+
+		for (int32 Index = 0; Index <= NumSteps; ++Index)
+		{
+			const float A = FMath::Max(PendingTime, Index * Step);
+			const float B = FMath::Min(End, (Index + 1) * Step);
+			if (B <= A)
+			{
+				continue;
+			}
+			auto& Batch = Index < NumSteps ? OutSteps[Index] : PartialNSInteractions;
+			auto& Segment = Batch.Add_GetRef(Input);
+			Segment.NSDuration = B - A;
+			Segment.bNSMoving = Component->bUseComponentVelocity && Input.EmissionType == ESourceEmissionType::Directional
+				&& !FMath::IsNearlyZero(Input.StrengthParameter.X);
+			Segment.PrevPosition = FMath::Lerp(Input.PrevPosition, Input.Position, (A - Start) / DeltaTime);
+			Segment.Position = FMath::Lerp(Input.PrevPosition, Input.Position, (B - Start) / DeltaTime);
+			// 固定线段胶囊随本步的位置平移，避免高速移动时线段落后于身体。
+			const FVector2D StepOffset = Segment.Position - Input.Position;
+			Segment.SegmentStart = Input.SegmentStart + StepOffset;
+			Segment.SegmentEnd = Input.SegmentEnd + StepOffset;
+		}
+	}
+}
+
 void UFluid2DSubsystem::UpdateSolverStepRequests(float DeltaTime)
 {
 	if (!GetWorld() || !GetWorld()->Scene || DeltaTime <= 0.0f)
@@ -232,6 +301,12 @@ void UFluid2DSubsystem::UpdateSolverStepRequests(float DeltaTime)
 	{
 		const EFluidSolverType SolverType = Fluid2DSolverType::FromIndex(SolverIndex);
 
+		// 密度体的编辑器预览只调度 NS 层。
+		if (GetWorld()->WorldType == EWorldType::Editor && SolverType != EFluidSolverType::NavierStokes)
+		{
+			continue;
+		}
+
 		if (SolverType == EFluidSolverType::SnowDeformation || !FluidConfig.IsSolverTypeEnabled(SolverType))
 		{
 			PendingSteps[SolverIndex].Reset();
@@ -239,20 +314,49 @@ void UFluid2DSubsystem::UpdateSolverStepRequests(float DeltaTime)
 		}
 
 		const FFluid2DSolverConfigBase& LayerConfig = FluidConfig.GetSolverConfig(SolverType);
+		const float PendingTime = PendingSteps[SolverIndex].PendingTime;
 		const int32 NumSteps = PendingSteps[SolverIndex].Accumulate(DeltaTime, LayerConfig.TimeStep, LayerConfig.MaxStepsPerUpdate);
+		TArray<TArray<FFluid2DInteractionData>> NSSteps;
+		if (SolverType == EFluidSolverType::NavierStokes)
+		{
+			CollectNSInteractions(DeltaTime, PendingTime, NumSteps, NSSteps);
+		}
 		if (NumSteps <= 0)
 		{
 			continue;
 		}
 
+		TArray<FFluid2DDensitySource> Sources;
+		if (SolverType == EFluidSolverType::NavierStokes)
+		{
+			for (const auto& Weak : DensityVolumes)
+			{
+				const auto* Volume = Weak.Get();
+				// 盒体默认隐藏游戏中的辅助线框，不能用 IsVisible 判断源是否启用。
+				if (!Volume || !Volume->bEnabled || !Volume->GetVisibleFlag() || !IsValid(Volume->DensityMaterial)
+					|| Volume->GetScaledBoxExtent().GetAbsMin() < KINDA_SMALL_NUMBER)
+				{
+					continue;
+				}
+				Sources.Add(FFluid2DDensitySource{TStrongObjectPtr<UObject>(Volume->DensityMaterial.Get()),
+					Volume->DensityMaterial->GetRenderProxy(), Volume->GetComponentTransform(), Volume->GetUnscaledBoxExtent(),
+					FMath::Max(Volume->DensityRate, 0.f), Volume->EdgeFade, uint32(Volume->InjectionMode),
+					Volume->Consumed, Volume->ImpulseSerial});
+			}
+		}
+
 		ENQUEUE_RENDER_COMMAND(Fluid2DRequestSolverSteps)(
-		[WorldScene = GetWorld()->Scene, SolverType, NumSteps](FRHICommandListImmediate& RHICmdList)
+		[WorldScene = GetWorld()->Scene, SolverType, NumSteps, NSSteps = MoveTemp(NSSteps), Sources = MoveTemp(Sources)](FRHICommandListImmediate& RHICmdList) mutable
 			{
 				if (WorldScene->GetRenderScene())
 				{
 					if (FFluid2DFieldSceneExtension* SceneExtension = WorldScene->GetRenderScene()->GetExtensionPtr<FFluid2DFieldSceneExtension>())
 					{
-						SceneExtension->RequestSolverSteps_RenderThread(SolverType, NumSteps);
+						if (SolverType == EFluidSolverType::NavierStokes)
+						{
+							SceneExtension->SetDensitySources_RenderThread(MoveTemp(Sources));
+						}
+						SceneExtension->RequestSolverSteps_RenderThread(SolverType, NumSteps, MoveTemp(NSSteps));
 					}
 				}
 			});
@@ -453,6 +557,7 @@ FVector2D UFluid2DSubsystem::GetFlowVelocityAt(const FVector& WorldPos, EFluidSo
 
 void UFluid2DSubsystem::ResetState()
 {
+	PartialNSInteractions.Reset();
 	for (FFluid2DFixedStepAccumulator& PendingStep : PendingSteps)
 	{
 		PendingStep.Reset();

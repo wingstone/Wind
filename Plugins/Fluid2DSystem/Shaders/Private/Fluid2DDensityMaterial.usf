@@ -1,0 +1,67 @@
+// Copyright TADemo. All Rights Reserved.
+
+#include "/Engine/Private/Common.ush"
+#define SUPPORT_CONTACT_SHADOWS 0
+#define EYE_ADAPTATION_LOOSE_PARAMETERS 1
+#include "/Engine/Generated/Material.ush"
+
+float4x4 Fluid2DWorldToBox;
+float4x4 Fluid2DBoxToWorld;
+float3 Fluid2DGridOrigin;
+float3 Fluid2DCellSize;
+int3 Fluid2DStart;
+int3 Fluid2DSize;
+float4 Fluid2DSettings;
+uint Fluid2DMode;
+RWTexture2D<float> Fluid2DOutput;
+
+// 注入体没有网格图元，坐标由盒变换和水平面上的网格中心提供。
+FPrimitiveSceneData GetPrimitiveData(FMaterialVertexParameters P) { return (FPrimitiveSceneData)0; }
+FPrimitiveSceneData GetPrimitiveData(FMaterialPixelParameters P) { return (FPrimitiveSceneData)0; }
+
+[numthreads(8,8,1)]
+void MainCS(uint3 Id : SV_DispatchThreadID)
+{
+	if (any(Id >= uint3(Fluid2DSize))) return;
+	uint3 Coord = Fluid2DStart + Id;
+	float3 Pos = Fluid2DGridOrigin + (Coord + 0.5) * Fluid2DCellSize;
+	float3 Box = mul(float4(Pos, 1), Fluid2DWorldToBox).xyz;
+	float Edge = 1 - max(abs(Box.x), max(abs(Box.y), abs(Box.z)));
+	if (Edge < 0) return;
+
+	ResolvedView = ResolveView();
+	FMaterialPixelParameters P = MakeInitializedMaterialPixelParameters();
+	P.LWCData = MakeMaterialLWCData(P);
+	P.AbsoluteWorldPosition = DFPromote(Pos);
+	P.LWCData.AbsoluteWorldPosition = WSPromote(Pos);
+	P.LWCData.LocalToWorld = WSPromote(Fluid2DBoxToWorld);
+	P.LWCData.WorldToLocal = WSPromoteInverse(Fluid2DWorldToBox);
+#if NUM_TEX_COORD_INTERPOLATORS > 0
+	P.TexCoords[0] = Box.xy * 0.5 + 0.5;
+#endif
+#if NUM_TEX_COORD_INTERPOLATORS > 1
+	P.TexCoords[1] = float2(Box.z * 0.5 + 0.5, 0);
+#endif
+	FPixelMaterialInputs Inputs;
+	CalcPixelMaterialInputs(P, Inputs);
+	float Value = 0;
+#if TEMPLATE_USES_SUBSTRATE
+	FSubstrateBSDF BSDF = Inputs.FrontMaterial.InlinedBSDF;
+	Value = VOLUMETRICFOGCLOUD_EXTINCTION(BSDF).r;
+#elif !MATERIAL_SHADINGMODEL_UNLIT
+	Value = GetMaterialSubsurfaceDataRaw(Inputs).r;
+#endif
+	Value = clamp(Value, 0, 65000);
+	float Mask = Fluid2DSettings.y > 0 ? smoothstep(0, Fluid2DSettings.y, Edge) : 1;
+	float Amount = Fluid2DSettings.x * Mask;
+	float Step = Amount * Fluid2DSettings.z;
+	float Field = Fluid2DOutput[Coord.xy];
+	if (Fluid2DMode == 1)
+		Field = lerp(Field, Value, 1 - exp(-Step));
+	else if (Fluid2DMode == 2)
+		Field *= exp(-Step * Value);
+	else
+		Field += Value * (Fluid2DMode == 3 ? Amount : Step);
+	Field = clamp(Field, 0, Fluid2DSettings.w);
+	Fluid2DOutput[Coord.xy] = Field;
+}

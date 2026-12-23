@@ -213,7 +213,10 @@ class FFluid2DInteractionApplicationCS : public FGlobalShader
 		SHADER_PARAMETER(uint32, InteractionEmissionTypeMask)
 		SHADER_PARAMETER(FVector2f, InteractionPosition)
 		SHADER_PARAMETER(FVector2f, InteractionPrevPosition)
+		SHADER_PARAMETER(FVector2f, InteractionSegmentStart)
+		SHADER_PARAMETER(FVector2f, InteractionSegmentEnd)
 		SHADER_PARAMETER(FVector2f, InteractionDirection)
+		SHADER_PARAMETER(FVector4f, NSInteraction)
 		SHADER_PARAMETER_RDG_TEXTURE_UAV(RWTexture2D, HeightField)
 		SHADER_PARAMETER_RDG_TEXTURE_UAV(RWTexture2D, VelocityField)
 	END_SHADER_PARAMETER_STRUCT()
@@ -241,6 +244,25 @@ class FFluid2DInteractionApplicationCS : public FGlobalShader
 /**
  * NS Step 1: Advection (Semi-Lagrangian)
  */
+class FNSDensityForceCS : public FGlobalShader
+{
+	DECLARE_GLOBAL_SHADER(FNSDensityForceCS);
+	SHADER_USE_PARAMETER_STRUCT(FNSDensityForceCS, FGlobalShader);
+
+	BEGIN_SHADER_PARAMETER_STRUCT(FParameters, )
+		SHADER_PARAMETER(int32, GridSize)
+		SHADER_PARAMETER(FVector2f, DensityImpulse)
+		SHADER_PARAMETER_RDG_TEXTURE_SRV(Texture2D, DensityField)
+		SHADER_PARAMETER_RDG_TEXTURE_SRV(Texture2D, VelocityField)
+		SHADER_PARAMETER_RDG_TEXTURE_UAV(RWTexture2D, OutVelocityField)
+	END_SHADER_PARAMETER_STRUCT()
+
+	static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters)
+	{
+		return IsFeatureLevelSupported(Parameters.Platform, ERHIFeatureLevel::SM5);
+	}
+};
+
 class FNSAdvectionCS : public FGlobalShader
 {
 	DECLARE_GLOBAL_SHADER(FNSAdvectionCS);
@@ -251,6 +273,7 @@ class FNSAdvectionCS : public FGlobalShader
 		SHADER_PARAMETER(float, DeltaTime)
 		SHADER_PARAMETER(float, CellSize)
 		SHADER_PARAMETER(float, Damping)
+		SHADER_PARAMETER(float, DensityDamping)
 		SHADER_PARAMETER(float, FlowNoiseIntensityMin)
 		SHADER_PARAMETER(float, FlowNoiseIntensityMax)
 		SHADER_PARAMETER(float, FlowNoiseTiling)

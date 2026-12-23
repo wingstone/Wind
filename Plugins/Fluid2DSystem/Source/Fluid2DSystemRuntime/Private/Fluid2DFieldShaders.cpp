@@ -15,6 +15,7 @@ IMPLEMENT_GLOBAL_SHADER(FFluid2DHeightToNormalCS, "/Plugin/Fluid2DSystem/Private
 IMPLEMENT_GLOBAL_SHADER(FFluid2DInteractionApplicationCS, "/Plugin/Fluid2DSystem/Private/Fluid2DInteractionApplication.usf", "MainCS", SF_Compute);
 
 // Navier-Stokes Solver (5 steps)
+IMPLEMENT_GLOBAL_SHADER(FNSDensityForceCS, "/Plugin/Fluid2DSystem/Private/NavierStokesSolver2D.usf", "DensityForceCS", SF_Compute);
 IMPLEMENT_GLOBAL_SHADER(FNSAdvectionCS, "/Plugin/Fluid2DSystem/Private/NavierStokesSolver2D.usf", "AdvectionCS", SF_Compute);
 IMPLEMENT_GLOBAL_SHADER(FNSDiffusionCS, "/Plugin/Fluid2DSystem/Private/NavierStokesSolver2D.usf", "DiffusionCS", SF_Compute);
 IMPLEMENT_GLOBAL_SHADER(FNSComputeDivergenceCS, "/Plugin/Fluid2DSystem/Private/NavierStokesSolver2D.usf", "ComputeDivergenceCS", SF_Compute);

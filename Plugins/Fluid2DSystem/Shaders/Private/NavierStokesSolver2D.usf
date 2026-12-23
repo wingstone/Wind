@@ -25,9 +25,10 @@
 int GridSize;
 float DeltaTime;
 float CellSize;
-float Density;
+float2 DensityImpulse;
 float Viscosity;
 float Damping;
+float DensityDamping;
 
 // Texture inputs (SRV)
 Texture2D VelocityField;
@@ -81,6 +82,14 @@ float LoadPressure(int2 Coord)
 //=============================================================================
 // Global flow noise helper
 //=============================================================================
+[numthreads(THREAD_GROUP_SIZE, THREAD_GROUP_SIZE, 1)]
+void DensityForceCS(uint3 Id : SV_DispatchThreadID)
+{
+	int2 Coord = int2(Id.xy);
+	if (any(Coord >= GridSize)) return;
+	OutVelocityField[Coord] = LoadVelocity(Coord) + DensityImpulse * max(LoadDensity(Coord), 0);
+}
+
 float2 GetGlobalFlowVelocity(int2 Coord)
 {
 	float2 UV = (float2(Coord) + 0.5) / float(GridSize);
@@ -119,7 +128,7 @@ void AdvectionCS(uint3 DispatchThreadId : SV_DispatchThreadID)
 
 	// Apply damping
 	NewVel *= Damping;
-	NewDensity *= Damping;
+	NewDensity *= DensityDamping;
 
 	OutVelocityField[Coord] = NewVel;
 	OutDensityField[Coord] = NewDensity;
@@ -143,6 +152,7 @@ void DiffusionCS(uint3 DispatchThreadId : SV_DispatchThreadID)
 	if (Coord.x == 0 || Coord.x == GridSize - 1 || Coord.y == 0 || Coord.y == GridSize - 1)
 	{
 		OutVelocityField[Coord] = float2(0, 0);
+		OutDensityField[Coord] = 0;
 		return;
 	}
 
@@ -189,7 +199,7 @@ void ComputeDivergenceCS(uint3 DispatchThreadId : SV_DispatchThreadID)
 	float2 Up    = LoadVelocity(Coord + int2(0, 1));
 	float2 Down  = LoadVelocity(Coord + int2(0, -1));
 
-	float Div = (Right.x - Left.x + Down.y - Up.y) / (2.0 * CellSize);
+	float Div = (Right.x - Left.x + Up.y - Down.y) / (2.0 * CellSize);
 
 	OutDivergenceField[Coord] = Div;
 }
@@ -243,7 +253,7 @@ void ProjectionCS(uint3 DispatchThreadId : SV_DispatchThreadID)
 	float pUp    = LoadPressure(Coord + int2(0, 1));
 	float pDown  = LoadPressure(Coord + int2(0, -1));
 
-	float2 PressureGrad = float2(pRight - pLeft, pDown - pUp) / (2.0 * CellSize);
+	float2 PressureGrad = float2(pRight - pLeft, pUp - pDown) / (2.0 * CellSize);
 	Vel -= PressureGrad;
 
 	// Boundary: zero velocity at edges
@@ -286,7 +296,7 @@ void ComputeVorticityCS(uint3 DispatchThreadId : SV_DispatchThreadID)
 	float2 vD = LoadVelocity(Coord + int2( 0,-1));
 	float2 vU = LoadVelocity(Coord + int2( 0, 1));
 
-	float Omega = (vR.y - vL.y - vD.x + vU.x) / (2.0 * CellSize);
+	float Omega = (vR.y - vL.y - vU.x + vD.x) / (2.0 * CellSize);
 
 	OutVorticityField[Coord] = Omega;
 }

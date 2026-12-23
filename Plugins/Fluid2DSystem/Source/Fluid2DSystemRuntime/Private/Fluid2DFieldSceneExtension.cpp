@@ -14,6 +14,13 @@
 
 DEFINE_LOG_CATEGORY_STATIC(LogFluid2DFieldSceneExtension, Log, All);
 
+#if !UE_BUILD_SHIPPING
+static TAutoConsoleVariable<int32> CVarNSDensityProbe(
+	TEXT("r.NavierStokes.DensityProbe"), 0,
+	TEXT("Set a new positive value for one synchronous density and velocity readback."),
+	ECVF_RenderThreadSafe);
+#endif
+
 IMPLEMENT_SCENE_EXTENSION(FFluid2DFieldSceneExtension);
 
 static TAutoConsoleVariable<bool> CVarShallowWaterAdvection(
@@ -147,10 +154,13 @@ void FFluid2DFieldSceneExtension::SetScrollOffset_RenderThread(EFluidSolverType 
 void FFluid2DFieldSceneExtension::SetInteractionsToApply_RenderThread(const TArray<FFluid2DInteractionData>& InteractionsToApply)
 {
 	check(IsInRenderingThread());
-	CurrentInteractions.Append(InteractionsToApply);
+	if (CurrentConfig.IsSolverTypeEnabled(EFluidSolverType::ShallowWater) || CurrentConfig.IsSolverTypeEnabled(EFluidSolverType::MaskAccumulate))
+	{
+		CurrentInteractions.Append(InteractionsToApply);
+	}
 }
 
-void FFluid2DFieldSceneExtension::RequestSolverSteps_RenderThread(EFluidSolverType SolverType, int32 NumSteps)
+void FFluid2DFieldSceneExtension::RequestSolverSteps_RenderThread(EFluidSolverType SolverType, int32 NumSteps, TArray<TArray<FFluid2DInteractionData>>&& NSSteps)
 {
 	check(IsInRenderingThread());
 
@@ -164,6 +174,15 @@ void FFluid2DFieldSceneExtension::RequestSolverSteps_RenderThread(EFluidSolverTy
 
 	// Cap the queue so a stalled render thread cannot build up an unbounded catch-up burst.
 	Layer.PendingStepCount = FMath::Min(Layer.PendingStepCount + NumSteps, MaxPendingSteps);
+	if (SolverType == EFluidSolverType::NavierStokes)
+	{
+		PendingNSInteractions.Append(MoveTemp(NSSteps));
+		const int32 Excess = PendingNSInteractions.Num() - Layer.PendingStepCount;
+		if (Excess > 0)
+		{
+			PendingNSInteractions.RemoveAt(0, Excess, EAllowShrinking::No);
+		}
+	}
 }
 
 void FFluid2DFieldSceneExtension::SetGlobalFlowData_RenderThread(EFluidSolverType SolverType, const FFluid2DGlobalFlowData& InFlowData)
@@ -177,6 +196,8 @@ void FFluid2DFieldSceneExtension::ResetState_RenderThread(FRHICommandListImmedia
 	check(IsInRenderingThread());
 
 	CurrentInteractions.Empty();
+	PendingNSInteractions.Reset();
+	DensitySources.Reset();
 	PendingSnow.Reset();
 
 	for (FFluid2DSolverLayer& Layer : SolverLayers)
@@ -368,6 +389,8 @@ void FFluid2DFieldSceneExtension::FUpdater::ExecuteShallowWaterSolver_RenderThre
 			Parameters->InteractionEmissionTypeMask = (1u << static_cast<uint32>(Interaction.EmissionType));
 			Parameters->InteractionPosition = FVector2f(Interaction.Position);
 			Parameters->InteractionPrevPosition = FVector2f(Interaction.PrevPosition);
+			Parameters->InteractionSegmentStart = FVector2f(Interaction.SegmentStart);
+			Parameters->InteractionSegmentEnd = FVector2f(Interaction.SegmentEnd);
 			Parameters->InteractionDirection = FVector2f(Interaction.ForceDirection);
 			Parameters->HeightField = GraphBuilder.CreateUAV(HeightRefs[Layer.CurrentHeightIndex]);
 			Parameters->VelocityField = GraphBuilder.CreateUAV(VelocityRefs[Layer.CurrentVelocityIndex]);
@@ -544,7 +567,9 @@ void FFluid2DFieldSceneExtension::FUpdater::ExecuteNavierStokesSolver_RenderThre
 		Parameters->GridSize = GridSize;
 		Parameters->DeltaTime = StepDeltaTime;
 		Parameters->CellSize = CellSize;
-		Parameters->Damping = FMath::Clamp(Config.Damping, 0.0f, 1.0f);
+		const float Retention = Config.VelocityHalfLife > 0.f ? FMath::Exp2(-StepDeltaTime / Config.VelocityHalfLife) : 1.f;
+		Parameters->Damping = FMath::Clamp(Config.Damping, 0.0f, 1.0f) * Retention;
+		Parameters->DensityDamping = FMath::Clamp(Config.DensityDamping, 0.f, 1.f);
 		Parameters->FlowNoiseIntensityMin = Layer.GlobalFlowData.FlowNoiseIntensityMin;
 		Parameters->FlowNoiseIntensityMax = Layer.GlobalFlowData.FlowNoiseIntensityMax;
 		Parameters->FlowNoiseTiling = Layer.GlobalFlowData.FlowNoiseTiling;
@@ -570,7 +595,14 @@ void FFluid2DFieldSceneExtension::FUpdater::ExecuteNavierStokesSolver_RenderThre
 			Layer.CurrentHeightIndex = (Layer.CurrentHeightIndex + 1) % 3;
 	}
 
-	// 1) Apply interaction impulses
+	// 先注入材质密度，再让交互脉冲修改同一张密度纹理。
+	if (DensityView && DensityUniforms)
+	{
+		AddFluid2DDensityPasses(GraphBuilder, *DensityView, *DensityUniforms, HeightRefs[Layer.CurrentHeightIndex],
+			Config, GridOrigin, StepDeltaTime, SceneData->DensitySources);
+	}
+
+	// 1) 应用交互脉冲
 	if (Interactions.Num() > 0)
 	{
 		FFluid2DInteractionApplicationCS::FPermutationDomain PermutationVector;
@@ -593,11 +625,19 @@ void FFluid2DFieldSceneExtension::FUpdater::ExecuteNavierStokesSolver_RenderThre
 			Parameters->InteractionRadius = Interaction.RadiusParameter.X;
 			Parameters->InteractionRadiusWidth = Interaction.RadiusParameter.Y;
 			Parameters->InteractionPowerFalloff = FMath::Max(Interaction.PowerFalloff, 1e-4f);
-			Parameters->InteractionHeightIntensity = Interaction.HeightIntensity;
+			const float Duration = Interaction.NSDuration;
+			Parameters->InteractionHeightIntensity = Interaction.HeightIntensity * (Duration / StepDeltaTime);
+			Parameters->NSInteraction = FVector4f(
+				FMath::Max(Config.InteractionDrag, 0.f) * Duration,
+				Interaction.bNSMoving ? Config.LateralPush : 0.f,
+				Interaction.bNSMoving ? FMath::Max(Config.DensityDisplacement, 0.f) * Duration : 0.f,
+				FMath::Clamp(Config.MaxDensity, 0.f, 65000.f));
 			Parameters->InteractionShapeType = (1u << static_cast<uint32>(Interaction.ShapeType));
 			Parameters->InteractionEmissionTypeMask = (1u << static_cast<uint32>(Interaction.EmissionType));
 			Parameters->InteractionPosition = FVector2f(Interaction.Position);
 			Parameters->InteractionPrevPosition = FVector2f(Interaction.PrevPosition);
+			Parameters->InteractionSegmentStart = FVector2f(Interaction.SegmentStart);
+			Parameters->InteractionSegmentEnd = FVector2f(Interaction.SegmentEnd);
 			Parameters->InteractionDirection = FVector2f(Interaction.ForceDirection);
 			Parameters->HeightField = GraphBuilder.CreateUAV(HeightRefs[Layer.CurrentHeightIndex]);
 			Parameters->VelocityField = GraphBuilder.CreateUAV(VelocityRefs[Layer.CurrentVelocityIndex]);
@@ -610,6 +650,20 @@ void FFluid2DFieldSceneExtension::FUpdater::ExecuteNavierStokesSolver_RenderThre
 				Parameters,
 				GroupCount);
 		}
+	}
+
+	// 以当前密度驱动速度，随后由压力投影消除散度。
+	if (!Config.DensityAcceleration.IsNearlyZero())
+	{
+		const TShaderMapRef<FNSDensityForceCS> Shader(GlobalShaderMap);
+		auto* Params = GraphBuilder.AllocParameters<FNSDensityForceCS::FParameters>();
+		Params->GridSize = GridSize;
+		Params->DensityImpulse = FVector2f(Config.DensityAcceleration) * StepDeltaTime;
+		Params->DensityField = GraphBuilder.CreateSRV(HeightRefs[Layer.CurrentHeightIndex]);
+		Params->VelocityField = GraphBuilder.CreateSRV(VelocityRefs[Layer.CurrentVelocityIndex]);
+		Layer.CurrentVelocityIndex = (Layer.CurrentVelocityIndex + 1) % 3;
+		Params->OutVelocityField = GraphBuilder.CreateUAV(VelocityRefs[Layer.CurrentVelocityIndex]);
+		FComputeShaderUtils::AddPass(GraphBuilder, RDG_EVENT_NAME("Fluid2D.NS.DensityForce"), Shader, Params, GroupCount);
 	}
 
 	// 2) Vorticity Confinement (GPU Gems): restore small-scale rotational detail
@@ -670,7 +724,7 @@ void FFluid2DFieldSceneExtension::FUpdater::ExecuteNavierStokesSolver_RenderThre
 	//    Solves implicit diffusion: (I - ν·Δt·∇²) u^{n+1} = u^n
 	int32 NumDiffusionJacobiIterations = FMath::Max(Config.NumDiffusionJacobiIterations, 1);
 	NumDiffusionJacobiIterations -= NumDiffusionJacobiIterations % 2;
-	if (NumDiffusionJacobiIterations > 0 && CVarNavierStokesDiffusion.GetValueOnRenderThread())
+	if (NumDiffusionJacobiIterations > 0 && Config.Viscosity > 0.f && CVarNavierStokesDiffusion.GetValueOnRenderThread())
 	{
 		const TShaderMapRef<FNSDiffusionCS> DiffusionCS(GlobalShaderMap);
 
@@ -875,6 +929,8 @@ void FFluid2DFieldSceneExtension::FUpdater::ExecuteMaskAccumulateSolver_RenderTh
 			Parameters->InteractionEmissionTypeMask = (1u << static_cast<uint32>(Interaction.EmissionType));
 			Parameters->InteractionPosition = FVector2f(Interaction.Position);
 			Parameters->InteractionPrevPosition = FVector2f(Interaction.PrevPosition);
+			Parameters->InteractionSegmentStart = FVector2f(Interaction.SegmentStart);
+			Parameters->InteractionSegmentEnd = FVector2f(Interaction.SegmentEnd);
 			Parameters->InteractionDirection = FVector2f(Interaction.ForceDirection);
 			Parameters->HeightField = GraphBuilder.CreateUAV(HeightRefs[Layer.CurrentHeightIndex]);
 			Parameters->VelocityField = nullptr;
@@ -1097,63 +1153,122 @@ void FFluid2DFieldSceneExtension::FUpdater::PreSceneUpdate(FRDGBuilder& GraphBui
 			continue;
 		}
 
-		// The game thread converts elapsed real time into whole fixed steps, so a high frame rate
-		// runs zero steps here while a low frame rate runs several to catch up.
-		const int32 NumSteps = Layer.PendingStepCount;
-		Layer.PendingStepCount = 0;
-
-		if (NumSteps <= 0)
+		if (SolverType == EFluidSolverType::NavierStokes)
 		{
+			// 材质注入需要视图。保留固定步及交互脉冲，等首个有效视图消费。
+			if (!SceneData->DensitySources.IsEmpty() || Layer.PendingStepCount <= 0)
+			{
+				continue;
+			}
+			RunSteps(GraphBuilder, SolverType, {});
+			SceneData->PendingNSInteractions.Reset();
 			continue;
 		}
-
-		// Scroll is quantized per step, so it is applied once before the first step of this frame.
-		if (Layer.GridScrollOffset != FIntVector2::ZeroValue)
+		if (Layer.PendingStepCount > 0)
 		{
-			ApplyScroll_RenderThread(GraphBuilder, Layer, LayerConfig, FIntPoint(Layer.GridScrollOffset.X, Layer.GridScrollOffset.Y));
-			Layer.GridScrollOffset = FIntVector2::ZeroValue;
-		}
-
-		const float StepDeltaTime = FMath::Max(LayerConfig.TimeStep, 1e-4f);
-
-		for (int32 StepIndex = 0; StepIndex < NumSteps; ++StepIndex)
-		{
-			// Interactions are impulses gathered since the previous simulated step: applying them to every
-			// catch-up step would multiply their strength at a low frame rate.
-			const TArrayView<const FFluid2DInteractionData> StepInteractions = StepIndex == 0 ? AllInteractions : TArrayView<const FFluid2DInteractionData>();
-			ExecuteSolver_RenderThread(GraphBuilder, Layer, SolverType, StepInteractions, StepDeltaTime);
-		}
-
-		bInteractionsConsumed = bInteractionsConsumed || AllInteractions.Num() > 0;
-
-		// Mark the simulated fields as externally readable only after every catch-up step ran: doing it inside
-		// the solver would lock them to SRV access and trip RDG validation when the next step writes them again.
-		const auto MarkFieldReadable = [&GraphBuilder](TRefCountPtr<IPooledRenderTarget>& RenderTarget, const TCHAR* DebugName)
-		{
-			if (RenderTarget.IsValid())
-			{
-				GraphBuilder.UseExternalAccessMode(GraphBuilder.RegisterExternalTexture(RenderTarget, DebugName), ERHIAccess::SRVMask, ERHIPipeline::All);
-			}
-		};
-
-		// Height / normal / velocity are the fields materials sample; invalid ones are skipped by the lambda.
-		MarkFieldReadable(Layer.GetCurrentHeightField(), TEXT("Fluid2D.Height.Current"));
-		MarkFieldReadable(Layer.GetNormalField(), TEXT("Fluid2D.Normal.Current"));
-		if (Layer.OutputVelocityFieldRT)
-		{
-			MarkFieldReadable(Layer.OutputVelocityFieldRT, TEXT("Fluid2D.OutputVelocity.Current"));
-		}
-		else
-		{
-			MarkFieldReadable(Layer.VelocityFieldRT[Layer.CurrentVelocityIndex], TEXT("Fluid2D.Velocity.Current"));
+			RunSteps(GraphBuilder, SolverType, AllInteractions);
+			bInteractionsConsumed = bInteractionsConsumed || !AllInteractions.IsEmpty();
 		}
 	}
-	
+
 	// Interactions are only dropped once a step actually simulated them, so impulses reaching the scene
 	// during skipped frames are kept instead of being thrown away.
 	if (bInteractionsConsumed)
 	{
 		SceneData->CurrentInteractions.Reset();
+	}
+}
+
+void FFluid2DFieldSceneExtension::FUpdater::RunSteps(FRDGBuilder& GraphBuilder, EFluidSolverType SolverType,
+	TArrayView<const FFluid2DInteractionData> AllInteractions)
+{
+	FFluid2DSolverLayer& Layer = SceneData->SolverLayers[Fluid2DSolverType::ToIndex(SolverType)];
+	const auto& LayerConfig = SceneData->CurrentConfig.GetSolverConfig(SolverType);
+	// The game thread converts elapsed real time into whole fixed steps, so a high frame rate
+	// runs zero steps here while a low frame rate runs several to catch up.
+	const int32 NumSteps = Layer.PendingStepCount;
+	Layer.PendingStepCount = 0;
+
+	if (NumSteps <= 0)
+	{
+		return;
+	}
+
+	// Scroll is quantized per step, so it is applied once before the first step of this frame.
+	if (Layer.GridScrollOffset != FIntVector2::ZeroValue)
+	{
+		ApplyScroll_RenderThread(GraphBuilder, Layer, LayerConfig, FIntPoint(Layer.GridScrollOffset.X, Layer.GridScrollOffset.Y));
+		Layer.GridScrollOffset = FIntVector2::ZeroValue;
+	}
+
+	const float StepDeltaTime = FMath::Max(LayerConfig.TimeStep, 1e-4f);
+
+	for (int32 StepIndex = 0; StepIndex < NumSteps; ++StepIndex)
+	{
+		// NS 按步消费轨迹，其余层仍只在第一步消费帧脉冲。
+		TArrayView<const FFluid2DInteractionData> StepInteractions;
+		if (SolverType == EFluidSolverType::NavierStokes)
+		{
+			StepInteractions = MakeArrayView(SceneData->PendingNSInteractions[StepIndex]);
+		}
+		else if (StepIndex == 0)
+		{
+			StepInteractions = AllInteractions;
+		}
+		ExecuteSolver_RenderThread(GraphBuilder, Layer, SolverType, StepInteractions, StepDeltaTime);
+	}
+
+#if !UE_BUILD_SHIPPING
+	// 只在手动调试时读回模拟值，不包含额外的全局流速。
+	const int32 Probe = CVarNSDensityProbe.GetValueOnRenderThread();
+	if (SolverType == EFluidSolverType::NavierStokes && Probe > 0 && Probe != SceneData->LastDensityProbe)
+	{
+		SceneData->LastDensityProbe = Probe;
+		for (const bool bVelocity : {false, true})
+		{
+			FRDGTextureRef Texture = GraphBuilder.RegisterExternalTexture(
+				bVelocity ? Layer.VelocityFieldRT[Layer.CurrentVelocityIndex] : Layer.GetCurrentHeightField());
+			AddReadbackTexturePass(GraphBuilder, RDG_EVENT_NAME("Fluid2D.NS.Probe"), Texture,
+				[Texture, Probe, bVelocity](FRHICommandListImmediate& Cmd)
+				{
+					TArray<FLinearColor> Data;
+					Cmd.ReadSurfaceData(Texture->GetRHI(), FIntRect(FIntPoint::ZeroValue, Texture->Desc.Extent),
+						Data, FReadSurfaceDataFlags(RCM_MinMax));
+					float Peak = 0.f;
+					double Sum = 0.;
+					for (const FLinearColor& Pixel : Data)
+					{
+						const float Value = bVelocity ? FVector2f(Pixel.R, Pixel.G).Size() : Pixel.R;
+						Peak = FMath::Max(Peak, Value);
+						Sum += Value;
+					}
+					UE_LOG(LogFluid2DFieldSceneExtension, Log, TEXT("NSProbe %d %s peak=%g sum=%g"), Probe,
+						bVelocity ? TEXT("speed") : TEXT("density"), Peak, Sum);
+				});
+		}
+	}
+#endif
+
+	// Mark the simulated fields as externally readable only after every catch-up step ran: doing it inside
+	// the solver would lock them to SRV access and trip RDG validation when the next step writes them again.
+	const auto MarkFieldReadable = [&GraphBuilder](TRefCountPtr<IPooledRenderTarget>& RenderTarget, const TCHAR* DebugName)
+	{
+		if (RenderTarget.IsValid())
+		{
+			GraphBuilder.UseExternalAccessMode(GraphBuilder.RegisterExternalTexture(RenderTarget, DebugName), ERHIAccess::SRVMask, ERHIPipeline::All);
+		}
+	};
+
+	// Height / normal / velocity are the fields materials sample; invalid ones are skipped by the lambda.
+	MarkFieldReadable(Layer.GetCurrentHeightField(), TEXT("Fluid2D.Height.Current"));
+	MarkFieldReadable(Layer.GetNormalField(), TEXT("Fluid2D.Normal.Current"));
+	if (Layer.OutputVelocityFieldRT)
+	{
+		MarkFieldReadable(Layer.OutputVelocityFieldRT, TEXT("Fluid2D.OutputVelocity.Current"));
+	}
+	else
+	{
+		MarkFieldReadable(Layer.VelocityFieldRT[Layer.CurrentVelocityIndex], TEXT("Fluid2D.Velocity.Current"));
 	}
 }
 
@@ -1335,6 +1450,18 @@ void FFluid2DFieldSceneExtension::FRenderer::UpdateSceneUniformBuffer(FRDGBuilde
 	check(IsInRenderingThread());
 
 	const FFluid2DFluidConfig& FluidConfig = SceneData->CurrentConfig;
+
+	const auto* Family = GetSceneRenderer().GetViewFamily();
+	if (!SceneData->DensitySources.IsEmpty() && FluidConfig.IsSolverTypeEnabled(EFluidSolverType::NavierStokes)
+		&& Family && !Family->Views.IsEmpty() && Family->Views[0]->ViewUniformBuffer.IsValid())
+	{
+		FUpdater Updater(SceneData);
+		Updater.DensityView = Family->Views[0];
+		Updater.DensityUniforms = &Buffer;
+		Updater.RunSteps(GraphBuilder, EFluidSolverType::NavierStokes, {});
+		SceneData->PendingNSInteractions.Reset();
+		SceneData->DensitySources.Reset();
+	}
 
 	FFluid2DSimulationParameters Parameters;
 

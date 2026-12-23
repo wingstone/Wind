@@ -4,12 +4,31 @@
 
 #include "CoreMinimal.h"
 #include "SceneExtensions.h"
+#include "UObject/StrongObjectPtr.h"
 #include "RenderGraphResources.h"
 #include "Fluid2DFluidTypes.h"
 
 class FFluid2DFieldProxy;
 class FRDGBuilder;
 class FSceneUniformBuffer;
+class FSceneView;
+
+struct FFluid2DDensitySource
+{
+	// 保持材质对象存活，供渲染线程访问
+	TStrongObjectPtr<UObject> MaterialOwner;
+	const class FMaterialRenderProxy* Proxy;
+	FTransform Transform;
+	FVector Extent;
+	float Rate;
+	float Fade;
+	uint32 Mode;
+	TSharedRef<uint64, ESPMode::ThreadSafe> Consumed;
+	uint64 Serial;
+};
+
+void AddFluid2DDensityPasses(FRDGBuilder& Graph, const FSceneView& View, FSceneUniformBuffer& Uniforms, FRDGTextureRef Field,
+	const FNSFluidConfig& Config, FVector2f Origin, float StepTime, const TArray<FFluid2DDensitySource>& Sources);
 
 /**
  * Simulation fields owned by a single solver type. Several solver types can be enabled at the same time,
@@ -82,6 +101,10 @@ public:
 		virtual void PostSceneUpdate(FRDGBuilder& GraphBuilder, const FScenePostUpdateChangeSet& ChangeSet) override;
 		//~ End ISceneExtensionUpdater Interface.
  
+		void RunSteps(FRDGBuilder& GraphBuilder, EFluidSolverType SolverType, TArrayView<const FFluid2DInteractionData> AllInteractions);
+		const FSceneView* DensityView = nullptr;
+		FSceneUniformBuffer* DensityUniforms = nullptr;
+
 		void ExecuteShallowWaterSolver_RenderThread(FRDGBuilder& GraphBuilder, FFluid2DSolverLayer& Layer, const FSWFluidConfig& Config, TArrayView<const FFluid2DInteractionData> Interactions, float StepDeltaTime);
 		void ExecuteNavierStokesSolver_RenderThread(FRDGBuilder& GraphBuilder, FFluid2DSolverLayer& Layer, const FNSFluidConfig& Config, TArrayView<const FFluid2DInteractionData> Interactions, float StepDeltaTime);
 		void ExecuteMaskAccumulateSolver_RenderThread(FRDGBuilder& GraphBuilder, FFluid2DSolverLayer& Layer, const FMAFluidConfig& Config, TArrayView<const FFluid2DInteractionData> Interactions);
@@ -143,7 +166,8 @@ public:
 	 * Queues NumSteps fixed simulation steps for a layer. The game thread converts elapsed real time into
 	 * whole steps, so the update rate follows TimeStep instead of the frame rate.
 	 */
-	void RequestSolverSteps_RenderThread(EFluidSolverType SolverType, int32 NumSteps);
+	void SetDensitySources_RenderThread(TArray<FFluid2DDensitySource>&& Sources) { DensitySources = MoveTemp(Sources); }
+	void RequestSolverSteps_RenderThread(EFluidSolverType SolverType, int32 NumSteps, TArray<TArray<FFluid2DInteractionData>>&& NSSteps);
 
 	void SetGlobalFlowData_RenderThread(EFluidSolverType SolverType, const FFluid2DGlobalFlowData& InFlowData);
 	void ResetState_RenderThread(FRHICommandListImmediate& RHICmdList);
@@ -155,6 +179,9 @@ private:
 	FFluid2DSolverLayer SolverLayers[Fluid2DSolverType::Count];
 
 	// --- Current frame data (render thread) ---
+	int32 LastDensityProbe = 0;
+	TArray<FFluid2DDensitySource> DensitySources;
+	TArray<TArray<FFluid2DInteractionData>> PendingNSInteractions;
 	TArray<FFluid2DInteractionData> CurrentInteractions;
 	FFluid2DFluidConfig CurrentConfig;
 };

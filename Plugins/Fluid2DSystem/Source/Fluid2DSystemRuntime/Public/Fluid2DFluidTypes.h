@@ -55,7 +55,16 @@ enum class ESourceShapeType : uint8
 
 	Ring UMETA(DisplayName = "Ring Shape"),
 
-	Capsule UMETA(DisplayName = "Capsule Shape (swept disk)")
+	/** 帧间位移扫掠出的圆盘轨迹：形状取决于每帧位移，静止时退化为 Disk。 */
+	Capsule UMETA(DisplayName = "Capsule Shape (swept disk)"),
+
+	/**
+	 * 真正的胶囊：一条固定方向的线段加半径，与帧间位移无关。
+	 * 线段以组件位置为中心，沿组件 Forward 在平面上的投影伸展（接近竖直时退回 Up，
+	 * 启用 CustomDirection 时沿自定义方向）CapsuleHalfLength，因此静止的细长物体
+	 * （例如跌倒的人）也能保留拉长的交互范围。半长为 0 时等价于 Disk。
+	 */
+	CapsuleSegment UMETA(DisplayName = "Capsule Shape (segment)")
 };
 
 UENUM(BlueprintType)
@@ -153,6 +162,14 @@ struct FNSFluidConfig : public FFluid2DSolverConfigBase
 {
 	GENERATED_BODY()
 
+	/** 单位密度沿世界 XY 方向施加的加速度（厘米每平方秒）。零表示只传输密度。 */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Fluid Simulation|Density")
+	FVector2D DensityAcceleration = FVector2D::ZeroVector;
+
+	/** 材质源混合后的密度上限。 */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Fluid Simulation|Density", meta=(ClampMin="0", ClampMax="65000"))
+	float MaxDensity = 1.f;
+
 	/** Viscosity coefficient */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Fluid Simulation", meta = (ClampMin = "0", UIMin = "0", UIMax = "10000"))
 	float Viscosity = 0.01f;
@@ -165,7 +182,27 @@ struct FNSFluidConfig : public FFluid2DSolverConfigBase
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Fluid Simulation", meta = (ClampMin = "1", ClampMax = "100", UIMin = "1", UIMax = "50"))
 	int32 NumDiffusionJacobiIterations = 20;
 
-	/** Damping factor */
+	/** 速度半衰期（秒），0 表示关闭额外衰减。 */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Fluid Simulation|Velocity", meta=(ClampMin="0"))
+	float VelocityHalfLife = 0.75f;
+
+	/** 每次平流保留的密度比例，与速度阻尼无关。 */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Fluid Simulation|Density", meta=(ClampMin="0", ClampMax="1"))
+	float DensityDamping = 1.f;
+
+	/** 流体趋近交互目标速度的速率（每秒）。 */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Fluid Simulation|Interaction", meta=(ClampMin="0"))
+	float InteractionDrag = 12.f;
+
+	/** 移动定向源向身体两侧推开的速度比例。 */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Fluid Simulation|Interaction", meta=(ClampMin="0"))
+	float LateralPush = 0.5f;
+
+	/** 移动定向源中心每秒排雾速率，0 表示只改变速度。 */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Fluid Simulation|Interaction", meta=(ClampMin="0"))
+	float DensityDisplacement = 12.f;
+
+	/** 每次平流保留的速度比例，与速度半衰期共同生效。 */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Fluid Simulation", meta = (ClampMin = "0", ClampMax = "1", UIMin = "0", UIMax = "1"))
 	float Damping = 1.0f;
 
@@ -319,6 +356,10 @@ struct FFluid2DInteractionData
 {
 	GENERATED_BODY()
 
+	// 当前运动片段在本次 NS 固定步内的持续时间。
+	float NSDuration = 0.f;
+	bool bNSMoving = false;
+
 	/** Interaction position in 2D */
 	UPROPERTY(BlueprintReadOnly, Category = "Interaction")
 	FVector2D Position = FVector2D::ZeroVector;
@@ -334,6 +375,14 @@ struct FFluid2DInteractionData
 	/** Interaction radius or ring radius and width */
 	UPROPERTY(BlueprintReadOnly, Category = "Interaction")
 	FVector2D RadiusParameter = FVector2D(100.0f, 0.0f);
+
+	/** CapsuleSegment 线段起点（世界 XY），其它形状与 Position 相同。 */
+	UPROPERTY(BlueprintReadOnly, Category = "Interaction")
+	FVector2D SegmentStart = FVector2D::ZeroVector;
+
+	/** CapsuleSegment 线段终点（世界 XY），其它形状与 Position 相同。 */
+	UPROPERTY(BlueprintReadOnly, Category = "Interaction")
+	FVector2D SegmentEnd = FVector2D::ZeroVector;
 
 	/** Interaction strength paramter: direction, omni, vortex */
 	UPROPERTY(BlueprintReadOnly, Category = "Interaction")

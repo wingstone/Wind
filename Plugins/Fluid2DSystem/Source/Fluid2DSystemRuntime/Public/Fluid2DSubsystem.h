@@ -11,6 +11,7 @@
 
 class FFluid2DFieldSceneExtension;
 class UFluid2DInteractionComponent;
+class UFluid2DDensityVolumeComponent;
 class UFluid2DFluidConfigComponent;
 class AFluid2DFlowVolume;
 class UFluid2DSystemSettings;
@@ -28,12 +29,16 @@ public:
 
 	UFluid2DSubsystem();
 
+	void RegisterDensityVolume(UFluid2DDensityVolumeComponent* Volume);
+	void UnregisterDensityVolume(UFluid2DDensityVolumeComponent* Volume);
+
 	// USubsystem interface
 	virtual void Initialize(FSubsystemCollectionBase& Collection) override;
 	virtual void Deinitialize() override;
 
 	// UTickableWorldSubsystem interface
 	virtual void Tick(float DeltaTime) override;
+	virtual bool IsTickableInEditor() const override;
 	virtual TStatId GetStatId() const override;
 	virtual bool DoesSupportWorldType(const EWorldType::Type WorldType) const override;
 
@@ -83,6 +88,7 @@ public:
 	void UnregisterSnowSource(class UFluid2DSnowInteractionComponent* Source);
 
 private:
+	TArray<TWeakObjectPtr<UFluid2DDensityVolumeComponent>> DensityVolumes;
 	void UpdateSnowCapture();
 	void ReleaseSnowCapture();
 	TArray<TWeakObjectPtr<class UFluid2DSnowInteractionComponent>> SnowSources;
@@ -104,6 +110,11 @@ private:
 	FIntVector2 LastScrollTargetLocationInts[Fluid2DSolverType::Count];
 
 	/** Real time accumulated per layer and not yet converted into a fixed simulation step. */
+	// 不足一个 NS 步的运动片段留到下一帧。
+	TArray<FFluid2DInteractionData> PartialNSInteractions;
+	void CollectNSInteractions(float DeltaTime, float PendingTime, int32 NumSteps,
+		TArray<TArray<FFluid2DInteractionData>>& OutSteps);
+
 	FFluid2DFixedStepAccumulator PendingSteps[Fluid2DSolverType::Count];
 
 	/** Compute the world-space location the simulation is sampling around this frame (player pawn / camera / last rendered view). */
