@@ -170,7 +170,8 @@ function Invoke-GenerateProjectFiles([string]$ue, [string]$proj) {
 
     Push-Location (Join-Path $ue 'Engine\Source')
     try {
-        & $dotnet $ubt -projectfiles "-project=$uproject"
+        # Source builds default to the engine workspace unless -game is explicit.
+        & $dotnet $ubt -projectfiles -game "-project=$uproject"
         $exitCode = $LASTEXITCODE
     } finally {
         Pop-Location

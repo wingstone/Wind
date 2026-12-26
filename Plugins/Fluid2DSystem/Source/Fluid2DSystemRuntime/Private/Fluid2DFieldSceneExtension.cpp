@@ -1021,10 +1021,12 @@ class FFluid2DSnowRidgeCS : public FGlobalShader
 {
 	DECLARE_GLOBAL_SHADER(FFluid2DSnowRidgeCS);
 	SHADER_USE_PARAMETER_STRUCT(FFluid2DSnowRidgeCS, FGlobalShader);
+	class FHorizontal : SHADER_PERMUTATION_BOOL("SNOW_HORIZONTAL");
+	using FPermutationDomain = TShaderPermutationDomain<FHorizontal>;
 	BEGIN_SHADER_PARAMETER_STRUCT(FParameters, )
 		SHADER_PARAMETER(uint32, GridSize)
 		SHADER_PARAMETER(float, RidgeStrength)
-		SHADER_PARAMETER(uint32, HorizontalPass)
+		SHADER_PARAMETER_RDG_TEXTURE_UAV(RWTexture2D<float2>, MomentResult)
 		SHADER_PARAMETER_RDG_TEXTURE(Texture2D, BlurSource)
 		SHADER_PARAMETER(float, RidgeRadiusUV)
 		SHADER_PARAMETER_SAMPLER(SamplerState, RidgeSampler)
@@ -1091,17 +1093,21 @@ static void ApplySnowFrame(FRDGBuilder& GraphBuilder, FFluid2DSolverLayer& Layer
 		Ridge->RidgeRadiusUV = Config.RidgeWidth / Width;
 		Ridge->RidgeSampler = TStaticSamplerState<SF_Bilinear, AM_Clamp, AM_Clamp>::GetRHI();
 		Ridge->Thickness = Params->Thickness;
-		FRDGTextureRef Horizontal = GraphBuilder.CreateTexture(Output->Desc, TEXT("Snow.BlurX"));
-		Ridge->HorizontalPass = 1;
+		FRDGTextureRef Horizontal = GraphBuilder.CreateTexture(FRDGTextureDesc::Create2D(
+			FIntPoint(Size, Size), PF_G16R16F, FClearValueBinding::None, TexCreate_ShaderResource | TexCreate_UAV), TEXT("Snow.BlurX"));
 		Ridge->BlurSource = Compression;
-		Ridge->Result = GraphBuilder.CreateUAV(Horizontal);
-		TShaderMapRef<FFluid2DSnowRidgeCS> RidgeShader(GetGlobalShaderMap(GMaxRHIFeatureLevel));
-		FComputeShaderUtils::AddPass(GraphBuilder, RDG_EVENT_NAME("Fluid2D.SnowBlurX"), RidgeShader, Ridge, Groups);
+		Ridge->MomentResult = GraphBuilder.CreateUAV(Horizontal);
+		FFluid2DSnowRidgeCS::FPermutationDomain Permutation;
+		Permutation.Set<FFluid2DSnowRidgeCS::FHorizontal>(true);
+		TShaderMapRef<FFluid2DSnowRidgeCS> BlurShader(GetGlobalShaderMap(GMaxRHIFeatureLevel), Permutation);
 		auto* Final = GraphBuilder.AllocParameters<FFluid2DSnowRidgeCS::FParameters>();
 		*Final = *Ridge;
-		Final->HorizontalPass = 0;
+		FComputeShaderUtils::AddPass(GraphBuilder, RDG_EVENT_NAME("Fluid2D.SnowBlurX"), BlurShader, Ridge, Groups);
+		Final->MomentResult = nullptr;
 		Final->BlurSource = Horizontal;
 		Final->Result = GraphBuilder.CreateUAV(Output);
+		Permutation.Set<FFluid2DSnowRidgeCS::FHorizontal>(false);
+		TShaderMapRef<FFluid2DSnowRidgeCS> RidgeShader(GetGlobalShaderMap(GMaxRHIFeatureLevel), Permutation);
 		FComputeShaderUtils::AddPass(GraphBuilder, RDG_EVENT_NAME("Fluid2D.SnowBlurYAndRidge"), RidgeShader, Final, Groups);
 	}
 	else

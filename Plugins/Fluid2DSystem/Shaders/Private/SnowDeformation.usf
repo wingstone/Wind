@@ -48,7 +48,18 @@ float RidgeStrength;
 float RidgeRadiusUV;
 SamplerState RidgeSampler;
 Texture2D BlurSource;
-uint HorizontalPass;
+RWTexture2D<float2> MomentResult;
+
+float2 SampleSnowMoments(float2 UV)
+{
+#if defined(SNOW_HORIZONTAL) && SNOW_HORIZONTAL
+	// 二阶矩除以雪层厚度，使两个通道都在半精度深度范围内。
+	float D = BlurSource.SampleLevel(RidgeSampler, UV, 0).r;
+	return float2(D, D * (D / max(Thickness, 1e-6)));
+#else
+	return BlurSource.SampleLevel(RidgeSampler, UV, 0).rg;
+#endif
+}
 
 [numthreads(8,8,1)]
 void SnowRidgeCS(uint3 Id : SV_DispatchThreadID)
@@ -58,28 +69,30 @@ void SnowRidgeCS(uint3 Id : SV_DispatchThreadID)
 
 	// Separable nine-tap Gaussian, sigma = half of the configured support radius.
 	float2 UV = (Id.xy + 0.5) / GridSize;
-	float2 StepUV = (HorizontalPass != 0 ? float2(1, 0) : float2(0, 1)) * (RidgeRadiusUV * 0.25);
+	#if defined(SNOW_HORIZONTAL) && SNOW_HORIZONTAL
+	float2 StepUV = float2(RidgeRadiusUV * 0.25, 0);
+#else
+	float2 StepUV = float2(0, RidgeRadiusUV * 0.25);
+#endif
 	static const float Weights[5] = { 0.20416369, 0.18017382, 0.12383154, 0.06628225, 0.02763055 };
-	float BlurredDepth = BlurSource.SampleLevel(RidgeSampler, UV, 0).r * Weights[0];
+	float2 Moments = SampleSnowMoments(UV) * Weights[0];
 	[unroll]
 	for (int i = 1; i <= 4; ++i)
 	{
 		float2 Delta = i * StepUV;
-		BlurredDepth += Weights[i] * (BlurSource.SampleLevel(RidgeSampler, UV + Delta, 0).r
-		                            + BlurSource.SampleLevel(RidgeSampler, UV - Delta, 0).r);
+		Moments += Weights[i] * (SampleSnowMoments(UV + Delta) + SampleSnowMoments(UV - Delta));
 	}
-	if (HorizontalPass != 0)
-	{
-		Result[Id.xy] = BlurredDepth;
-		return;
-	}
-	// The sine is an upward displacement. The material stores positive depth downwards.
+#if defined(SNOW_HORIZONTAL) && SNOW_HORIZONTAL
+	MomentResult[Id.xy] = Moments;
+#else
+	// 用二阶矩与一阶矩之比估算局部压陷深度，保留浅脚印的完整正弦轮廓。
+	float MeanDepth = Moments.x;
+	float ReferenceDepth = clamp(Thickness * Moments.y / max(MeanDepth, 1e-6), MeanDepth, Thickness);
+	float T = saturate(MeanDepth / max(ReferenceDepth, 1e-6));
 	const float SnowPi = 3.14159265359;
-	float T = saturate(BlurredDepth / max(Thickness, 1e-6));
-	float Phase = lerp(SnowPi, -0.5 * SnowPi, T);
-	float Profile = T > 0.0 ? sin(Phase) : 0.0;
-	float FinalDepth = -Thickness * Profile * (Profile > 0.0 ? RidgeStrength : 1.0);
-	Result[Id.xy] = FinalDepth;
+	float Profile = sin(1.5 * SnowPi * T);
+	Result[Id.xy] = -ReferenceDepth * Profile * (Profile > 0.0 ? RidgeStrength : 1.0);
+#endif
 }
 
 Texture2D SignedDepth;
