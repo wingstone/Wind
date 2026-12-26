@@ -7,6 +7,7 @@ Codex、VS Code Copilot 和 Claude Code 共用规则、任务步骤及 PowerShel
 | 需求 | 功能内容的维护位置 |
 |---|---|
 | 所有任务都要遵守的约束、何时构建、汇报格式、Git 操作 | [AGENTS.md](../../AGENTS.md) |
+| 引擎选择、引擎补丁、标签、序列化和官方行为回退验收 | [ue-engine.md](Rules/ue-engine.md) |
 | 反射宏、对象生命周期、头文件顺序、代码风格 | [ue-cpp.md](Rules/ue-cpp.md) |
 | 模块依赖、PCH、重新生成工程的操作及诊断 | [ue-build.md](Rules/ue-build.md) |
 | 新增游戏或插件模块的步骤 | [ue-add-module.md](Workflows/ue-add-module.md) |

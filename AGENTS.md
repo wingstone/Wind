@@ -1,15 +1,16 @@
-# Wind — Unreal Engine 5.8 项目
+# Wind — Unreal Engine 项目
 
 ## 环境
 
-- 引擎：`E:\ProgramFiles\Epic Games\UE_5.8`，在工作区中挂载为 `UE5` 文件夹
-- 工程：`Wind.uproject`，`EngineAssociation: "5.8"`
-- 工具链：VS2022（`E:\ProgramFiles\VS2022`）+ MSVC 14.44，C++20
+- 引擎路径唯一来源为仓库根目录 `local.config` 的 `UE_ROOT`，支持官方安装版和自编译版，不按版本号筛选。工具共用 `Tools/ue-paths.ps1`。禁止硬编码安装路径、依赖工作区显示名或用 `EngineAssociation` 选引擎。
+- 工程：`Wind.uproject`
 - 游戏模块：`Source/Wind/`，模块名 `Wind`，导出宏 `WIND_API`
 
 ## 任务入口
 
 路径均相对 Wind 仓库根目录。执行下列任务时先读对应文件，按其中步骤操作。目录与维护方法见 [工作流说明](Docs/AI/README.md)。
+
+- 涉及引擎源码、Shader、引擎补丁或相关审查时先读 [引擎修改规范](Docs/AI/Rules/ue-engine.md)。所有改动必须与对应官方基线双向序列化兼容、可恢复官方行为，并按功能使用成对的 `[Wind]` 标签。
 
 - 实现或重构 UE C++（含插件）时读 [C++ 规范](Docs/AI/Rules/ue-cpp.md)。
 - 增删模块源文件、修改模块注册、依赖、`*.Build.cs`、`*.Target.cs` 或 `*.uplugin` 时读 [构建规范](Docs/AI/Rules/ue-build.md)，先重新生成工程数据再构建。
@@ -24,7 +25,7 @@
 
 - `Wind.code-workspace`（含构建任务与启动配置）、`.vscode/c_cpp_properties.json`、`compileCommands_*.json` 都由 UBT 生成，不要手改；IDE 格式由 `Build/BuildConfiguration.xml` 指定为 VisualStudioCode。`.ignore` 也会被 UBT 覆写，脚本会按首行标记还原手工维护的版本。
 
-- UE 5.8 **不存在** `RunUBT.bat`，不要引用它。
+- 使用配置引擎自带的 `Engine/Build/BatchFiles/Build.bat`，由引擎选择 SDK 和 UBT。
 
 - 烘焙 OfflineHeightMap（跑 `UWorldPartitionOfflineHeightMapBuilder`，地图里必须有 `AOfflineHeightMapActor`）：
 
@@ -54,7 +55,7 @@ Tools\bake-offline-heightmap.bat /Game/ArtLab/Rain/Demo_Rain
 - 绝不手工编辑 `*.generated.h`、`Intermediate/`、`Binaries/`、`DerivedDataCache/`、`Saved/`
 - 绝不修改 `Wind.uproject` 的 `EngineAssociation`
 - 新增依赖只能写进 `*.Build.cs`；不要在源码里用 `#include` 绕过模块边界
-- `UE5` 文件夹下的引擎源码是只读参考，不要修改引擎文件
+- 引擎默认只读。仅用户明确要求修改引擎或应用补丁时，才可在已确认的自编译源码树内修改指定范围。官方安装目录及用于对照的干净基线始终只读。
 - `Wind.code-workspace`、`.vscode/compileCommands_*.json`、`c_cpp_properties.json` 由 UBT 生成，不要手改；`.vscode/settings.json` 与 `.ignore` 是手写的（`.ignore` 会被 UBT 覆写，`Tools\setup-vscode.ps1` 按首行标记还原）
 
 ### Git 操作硬性约束

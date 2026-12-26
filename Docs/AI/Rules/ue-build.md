@@ -16,7 +16,7 @@ PCHUsage = PCHUsageMode.UseExplicitOrSharedPCHs;
 PrivatePCHHeaderFile = "WindPCH.h";
 ```
 
-`Source/*.Target.cs` 中的 `DefaultBuildSettings = BuildSettingsVersion.V7` 与 `IncludeOrderVersion = EngineIncludeOrderVersion.Unreal5_8` 也保持不动。
+`Source/*.Target.cs` 中的 `DefaultBuildSettings` 和 `IncludeOrderVersion` 是项目编译策略，不能用于筛选引擎。切换引擎时保持原值，若目标 UBT 缺少对应枚举，单独报告编译兼容性问题。引擎选择及对照验证见 [引擎修改规范](ue-engine.md)。
 
 改动 `DefaultBuildSettings`、`IncludeOrderVersion`、`PCHUsage` 或 `bUseUnity` 会触发全量重编（涉及插件和引擎依赖，代价极高），必须先向用户确认。
 
